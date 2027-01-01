@@ -1,0 +1,57 @@
+{
+  "name": "prooflens",
+  "version": "0.1.0",
+  "mcpName": "io.github.Smartkamel/prooflens",
+  "description": "Zero dependency local forensics lab for photos, bank receipts, PDFs, and text: Error Level Analysis, copy move detection, C2PA provenance, hidden PDF traps, and invisible watermark scanning.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://smartkamel.github.io/prooflens/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Smartkamel/prooflens.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Smartkamel/prooflens/issues"
+  },
+  "keywords": [
+    "forensics",
+    "c2pa",
+    "error-level-analysis",
+    "image-forensics",
+    "deepfake-detection",
+    "exif",
+    "pdf-security",
+    "prompt-injection",
+    "watermark",
+    "homoglyph",
+    "privacy",
+    "mcp",
+    "mcp-server"
+  ],
+  "bin": {
+    "prooflens": "dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "skills",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "bun test",
+    "demo": "node dist/cli.js demo"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

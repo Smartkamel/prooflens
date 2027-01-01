@@ -1,0 +1,5 @@
+node_modules/
+dist/
+prooflens-report.html
+*.tgz
+.DS_Store

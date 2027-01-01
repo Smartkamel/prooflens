@@ -1,0 +1,46 @@
+name: "ProofLens Media and Document Forensics Gate"
+description: "Inspect images, PDFs, and text locally for AI provenance, ELA tampering, hidden PDF traps, and invisible watermarks."
+branding:
+  icon: "search"
+  color: "blue"
+
+inputs:
+  path:
+    description: "File path to inspect (PNG, JPEG, WebP, PDF, or text file)."
+    required: true
+  fail-on:
+    description: "Minimum verdict threshold to fail the check: notice, suspicious, or tampered."
+    required: false
+    default: "suspicious"
+  html-report:
+    description: "Optional path to write a standalone HTML forensic dossier."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+
+    - name: Install and build ProofLens
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        npm ci
+        npm run build
+
+    - name: Run ProofLens inspection
+      shell: bash
+      env:
+        TARGET_PATH: ${{ inputs.path }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        HTML_OUT: ${{ inputs.html-report }}
+      run: |
+        ARGS=("inspect" "$TARGET_PATH" "--fail-on" "$FAIL_ON")
+        if [ -n "$HTML_OUT" ]; then
+          ARGS+=("--html" "$HTML_OUT")
+        fi
+        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"

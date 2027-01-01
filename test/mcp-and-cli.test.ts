@@ -1,0 +1,126 @@
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { buildDemoHiddenTrapPdf, buildDemoReceiptPng } from "../src/demo.js";
+import { PROOFLENS_VERSION } from "../src/version.js";
+
+const CLI_PATH = path.resolve(import.meta.dir, "..", "dist", "cli.js");
+
+function runCli(args: string[], stdin?: string) {
+  return spawnSync(process.execPath, [CLI_PATH, ...args], {
+    input: stdin,
+    encoding: "utf8"
+  });
+}
+
+describe("CLI and stdio MCP server", () => {
+  test("CLI version, demo JSON, and fail-on gate behave deterministically", () => {
+    const ver = runCli(["--version"]);
+    expect(ver.status).toBe(0);
+    expect(ver.stdout.trim()).toBe(PROOFLENS_VERSION);
+
+    const demo = runCli(["demo", "--json"]);
+    expect(demo.status).toBe(0);
+    const reports = JSON.parse(demo.stdout) as Array<{ target: string; verdict: string }>;
+    expect(reports.length).toBe(4);
+    expect(reports.every((r) => r.verdict === "tampered_or_synthetic")).toBe(true);
+
+    const tmpPdf = path.join(os.tmpdir(), `prooflens-test-${Date.now()}.pdf`);
+    fs.writeFileSync(tmpPdf, buildDemoHiddenTrapPdf());
+    try {
+      const inspectGate = runCli(["inspect", tmpPdf, "--fail-on", "suspicious", "--json"]);
+      expect(inspectGate.status).toBe(1);
+      const parsed = JSON.parse(inspectGate.stdout) as { format: string; verdict: string };
+      expect(parsed.format).toBe("pdf");
+      expect(parsed.verdict).toBe("tampered_or_synthetic");
+    } finally {
+      fs.unlinkSync(tmpPdf);
+    }
+  });
+
+  test("stdio MCP server handles initialize, tools/list, and all 4 tools over NDJSON", () => {
+    const tmpPdf = path.join(os.tmpdir(), `prooflens-mcp-${Date.now()}.pdf`);
+    fs.writeFileSync(tmpPdf, buildDemoHiddenTrapPdf());
+    const receiptB64 = Buffer.from(buildDemoReceiptPng()).toString("base64");
+
+    const messages = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+      { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "clean_hidden_text",
+          arguments: { text: "p\u0430ypal.com\u200b می‌خواهم" }
+        }
+      },
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "inspect_media_file",
+          arguments: { contentBase64: receiptB64, filename: "receipt.png" }
+        }
+      },
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "inspect_pdf_file",
+          arguments: { filePath: tmpPdf }
+        }
+      }
+    ];
+
+    try {
+      const res = runCli(["mcp"], messages.map((m) => JSON.stringify(m)).join("\n") + "\n");
+      expect(res.status).toBe(0);
+      const lines = res.stdout
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l) as { id: number; result: Record<string, unknown> });
+
+      expect(lines.length).toBe(5);
+      const listResult = lines[1]!.result as {
+        tools: Array<{ name: string; inputSchema: { additionalProperties?: boolean } }>;
+      };
+      expect(listResult.tools.length).toBe(4);
+      for (const t of listResult.tools) {
+        expect(t.inputSchema.additionalProperties).toBe(false);
+      }
+
+      const cleanPayload = JSON.parse(
+        ((lines[2]!.result as { content: Array<{ text: string }> }).content[0]!.text)
+      ) as { cleanText: string; persianZwnjPreserved: number };
+      expect(cleanPayload.cleanText).toBe("paypal.com می‌خواهم");
+      expect(cleanPayload.persianZwnjPreserved).toBe(1);
+
+      const mediaPayload = JSON.parse(
+        ((lines[3]!.result as { content: Array<{ text: string }> }).content[0]!.text)
+      ) as { verdict: string };
+      expect(mediaPayload.verdict).toBe("tampered_or_synthetic");
+
+      const pdfPayload = JSON.parse(
+        ((lines[4]!.result as { content: Array<{ text: string }> }).content[0]!.text)
+      ) as { revisionCount: number; hiddenTextHits: unknown[] };
+      expect(pdfPayload.revisionCount).toBe(2);
+      expect(pdfPayload.hiddenTextHits.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      fs.unlinkSync(tmpPdf);
+    }
+  });
+
+  test("stdio MCP server also supports Content-Length framing", () => {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping", params: {} });
+    const framed = `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`;
+    const res = runCli(["mcp"], framed);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("Content-Length:");
+    expect(res.stdout).toContain('"id":9');
+  });
+});
