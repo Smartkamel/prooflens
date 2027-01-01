@@ -5,6 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-067647.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0F52BA.svg)](package.json)
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-smartkamel-prooflens-9ba38dcb/badge.svg)](https://www.tensorblock.co/mcp/servers/github-smartkamel-prooflens-9ba38dcb)
+[![Listed in Awesome MCP Servers](https://sagargupta.online/awesome-mcp-servers/badge.svg)](https://github.com/Sagargupta16/awesome-mcp-servers)
 
 
 **100% local forensics studio, CLI, SDK, and MCP server for photos, bank receipt screenshots, PDFs, and pasted text.**
@@ -71,7 +72,7 @@ console.log(textReport.textForensics?.cleanText);
 
 ## MCP server setup
 
-ProofLens is registered in the Official MCP Registry (`io.github.Smartkamel/prooflens`) and ships a zero dependency stdio MCP server supporting both NDJSON and `Content-Length` framing. Add it in one command with Claude Code:
+ProofLens is registered in the Official MCP Registry (`io.github.Smartkamel/prooflens`), verified on [Glama](https://glama.ai/mcp/servers/Smartkamel/prooflens), and ships a zero dependency stdio MCP server supporting both NDJSON and `Content-Length` framing. Add it in one command with Claude Code:
 
 ```bash
 claude mcp add prooflens -- npx -y prooflens mcp
