@@ -1,6 +1,7 @@
 # ProofLens
 
 [![CI](https://github.com/Smartkamel/prooflens/actions/workflows/ci.yml/badge.svg)](https://github.com/Smartkamel/prooflens/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/prooflens?color=0F52BA)](https://www.npmjs.com/package/prooflens)
 [![License: MIT](https://img.shields.io/badge/License-MIT-067647.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0F52BA.svg)](package.json)
 
@@ -68,7 +69,13 @@ console.log(textReport.textForensics?.cleanText);
 
 ## MCP server setup
 
-ProofLens ships a zero dependency stdio MCP server supporting both NDJSON and `Content-Length` framing. Add it to Claude Desktop, Cursor, Windsurf, or any MCP client:
+ProofLens is registered in the Official MCP Registry (`io.github.Smartkamel/prooflens`) and ships a zero dependency stdio MCP server supporting both NDJSON and `Content-Length` framing. Add it in one command with Claude Code:
+
+```bash
+claude mcp add prooflens -- npx -y prooflens mcp
+```
+
+Or add the JSON configuration to Claude Desktop, Cursor, Windsurf, or any MCP client:
 
 ```json
 {
