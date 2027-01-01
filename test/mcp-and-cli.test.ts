@@ -46,6 +46,18 @@ describe("CLI and stdio MCP server", () => {
 
       const unknownFlag = runCli(["inspect", tmpPdf, "--not-a-real-flag"]);
       expect(unknownFlag.status).toBe(2);
+
+      const equalsSyntax = runCli(["inspect", "--fail-on=suspicious", "--json", "--", tmpPdf]);
+      expect(equalsSyntax.status).toBe(1);
+      expect((JSON.parse(equalsSyntax.stdout) as { format: string }).format).toBe("pdf");
+
+      const dirTarget = runCli(["inspect", os.tmpdir()]);
+      expect(dirTarget.status).toBe(2);
+      expect(dirTarget.stderr).toContain("not a regular file");
+
+      const cleanGate = runCli(["text", "--clean", "--fail-on=suspicious", "p\u0430ypal.com\u200b"]);
+      expect(cleanGate.status).toBe(1);
+      expect(cleanGate.stdout).toBe("paypal.com");
     } finally {
       fs.unlinkSync(tmpPdf);
     }
@@ -126,12 +138,24 @@ describe("CLI and stdio MCP server", () => {
     }
   });
 
-  test("stdio MCP server also supports Content-Length framing", () => {
-    const body = JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping", params: {} });
-    const framed = `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`;
+  test("stdio MCP server supports Content-Length framing, protocol negotiation, and parse errors", () => {
+    const initBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26" }
+    });
+    const pingBody = JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping", params: {} });
+    const framed =
+      `Content-Length: ${Buffer.byteLength(initBody, "utf8")}\r\n\r\n${initBody}` +
+      `Content-Length: ${Buffer.byteLength(pingBody, "utf8")}\n\n${pingBody}`;
     const res = runCli(["mcp"], framed);
     expect(res.status).toBe(0);
-    expect(res.stdout).toContain("Content-Length:");
+    expect(res.stdout).toContain('"protocolVersion":"2025-03-26"');
     expect(res.stdout).toContain('"id":9');
+
+    const badJson = runCli(["mcp"], "{not-valid-json\n");
+    expect(badJson.status).toBe(0);
+    expect(badJson.stdout).toContain("-32700");
   });
 });

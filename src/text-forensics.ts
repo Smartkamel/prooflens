@@ -70,6 +70,31 @@ function isArabicOrPersianLetter(cp: number): boolean {
   );
 }
 
+const EXTENDED_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
+
+function isEmojiPictographic(ch: string): boolean {
+  return EXTENDED_PICTOGRAPHIC_RE.test(ch);
+}
+
+function isEmojiKeycapBase(cp: number): boolean {
+  return (cp >= 0x30 && cp <= 0x39) || cp === 0x23 || cp === 0x2a;
+}
+
+function isEmojiZwjLeft(entry: { cp: number; ch: string } | undefined): boolean {
+  if (!entry) return false;
+  return (
+    isEmojiPictographic(entry.ch) ||
+    (entry.cp >= 0x1f3fb && entry.cp <= 0x1f3ff) ||
+    entry.cp === 0xfe0f ||
+    entry.cp === 0x20e3
+  );
+}
+
+function isEmojiZwjRight(entry: { cp: number; ch: string } | undefined): boolean {
+  if (!entry) return false;
+  return isEmojiPictographic(entry.ch);
+}
+
 function formatCodePoint(cp: number): string {
   return `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`;
 }
@@ -139,7 +164,20 @@ export function inspectTextForensics(input: string): TextForensicsReport {
     flushTagBuffer();
 
     // 2. Variation selectors (U+FE00..U+FE0F and U+E0100..U+E01EF)
+    // Preserve legitimate single Emoji presentation U+FE0F following an emoji/keycap base
     if ((cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef)) {
+      if (cp === 0xfe0f) {
+        const prev = codePoints[i - 1];
+        const next = codePoints[i + 1];
+        const legitimateEmojiVs =
+          prev !== undefined &&
+          prev.cp !== 0xfe0f &&
+          (isEmojiPictographic(prev.ch) || (isEmojiKeycapBase(prev.cp) && next?.cp === 0x20e3));
+        if (legitimateEmojiVs) {
+          cleanChars.push(cur.ch);
+          continue;
+        }
+      }
       variationSelectorCount += 1;
       if (findings.length < 100) {
         findings.push({
@@ -170,7 +208,7 @@ export function inspectTextForensics(input: string): TextForensicsReport {
       continue;
     }
 
-    // 4. Zero-width & invisible format characters (script-aware for Persian U+200C)
+    // 4. Zero-width & invisible format characters (script-aware for Persian U+200C and Emoji U+200D)
     if (cp in ZERO_WIDTH_NAMES) {
       if (cp === 0x200c) {
         const prevCp = codePoints[i - 1]?.cp ?? 0;
@@ -180,6 +218,10 @@ export function inspectTextForensics(input: string): TextForensicsReport {
           cleanChars.push(cur.ch);
           continue;
         }
+      }
+      if (cp === 0x200d && isEmojiZwjLeft(codePoints[i - 1]) && isEmojiZwjRight(codePoints[i + 1])) {
+        cleanChars.push(cur.ch);
+        continue;
       }
       invisibleCount += 1;
       if (findings.length < 100) {

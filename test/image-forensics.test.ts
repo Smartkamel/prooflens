@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import zlib from "node:zlib";
 import { buildDemoReceiptPng } from "../src/demo.js";
 import {
   decodePngRgba,
@@ -25,6 +26,56 @@ describe("pixel level ELA and copy move forensics", () => {
     expect(decoded!.width).toBe(width);
     expect(decoded!.height).toBe(height);
     expect(Buffer.compare(Buffer.from(decoded!.rgba), Buffer.from(rgba))).toBe(0);
+  });
+
+  test("decodes 8 bit indexed palette PNGs (colorType 3) with tRNS alpha and guards tiny inputs", () => {
+    const makeChunk = (type: string, data: Buffer): Buffer => {
+      const out = Buffer.alloc(12 + data.length);
+      out.writeUInt32BE(data.length, 0);
+      out.write(type, 4, "ascii");
+      data.copy(out, 8);
+      return out;
+    };
+    const w = 16;
+    const h = 16;
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 3; // Indexed palette
+    const plte = Buffer.from([10, 20, 30, 200, 210, 220]);
+    const trns = Buffer.from([128, 255]);
+    const raw = Buffer.alloc(h * (w + 1));
+    for (let y = 0; y < h; y += 1) {
+      raw[y * (w + 1)] = 0;
+      for (let x = 0; x < w; x += 1) {
+        raw[y * (w + 1) + 1 + x] = (x + y) % 2;
+      }
+    }
+    const idat = zlib.deflateSync(raw);
+    const png = new Uint8Array(
+      Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        makeChunk("IHDR", ihdr),
+        makeChunk("PLTE", plte),
+        makeChunk("tRNS", trns),
+        makeChunk("IDAT", idat),
+        makeChunk("IEND", Buffer.alloc(0))
+      ])
+    );
+
+    const decoded = decodePngRgba(png);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.rgba[0]).toBe(10);
+    expect(decoded!.rgba[1]).toBe(20);
+    expect(decoded!.rgba[2]).toBe(30);
+    expect(decoded!.rgba[3]).toBe(128);
+    expect(decoded!.rgba[4]).toBe(200);
+    expect(decoded!.rgba[7]).toBe(255);
+
+    const tiny = runPixelForensics(4, 4, new Uint8Array(64));
+    expect(tiny.blocksAnalyzed).toBe(0);
+    expect(tiny.signals.length).toBe(0);
   });
 
   test("detects both localized ELA hotspot and copy move clone in altered demo receipt", () => {

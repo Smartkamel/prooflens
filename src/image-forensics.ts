@@ -138,7 +138,7 @@ function paethPredictor(a: number, b: number, c: number): number {
 
 /**
  * Pure TypeScript zero dependency PNG decoder for 8 bit non interlaced PNGs
- * (Grayscale, RGB, Gray+Alpha, RGBA). Returns null for unsupported PNG variants.
+ * (Grayscale, RGB, Indexed Palette, Gray+Alpha, RGBA). Returns null for unsupported PNG variants.
  */
 export function decodePngRgba(
   bytes: Uint8Array
@@ -158,6 +158,8 @@ export function decodePngRgba(
   let bitDepth = 0;
   let colorType = 0;
   let interlace = 0;
+  let palette: Uint8Array | null = null;
+  let trns: Uint8Array | null = null;
   const idatParts: Uint8Array[] = [];
 
   let pos = 8;
@@ -179,6 +181,10 @@ export function decodePngRgba(
       bitDepth = bytes[dataStart + 8]!;
       colorType = bytes[dataStart + 9]!;
       interlace = bytes[dataStart + 12]!;
+    } else if (type === "PLTE" && len >= 3 && len % 3 === 0) {
+      palette = bytes.subarray(dataStart, dataEnd);
+    } else if (type === "tRNS") {
+      trns = bytes.subarray(dataStart, dataEnd);
     } else if (type === "IDAT") {
       idatParts.push(bytes.subarray(dataStart, dataEnd));
     } else if (type === "IEND") {
@@ -193,7 +199,10 @@ export function decodePngRgba(
   let bpp = 0;
   if (colorType === 0) bpp = 1;
   else if (colorType === 2) bpp = 3;
-  else if (colorType === 4) bpp = 2;
+  else if (colorType === 3) {
+    if (!palette) return null;
+    bpp = 1;
+  } else if (colorType === 4) bpp = 2;
   else if (colorType === 6) bpp = 4;
   else return null;
 
@@ -205,15 +214,16 @@ export function decodePngRgba(
     off += part.length;
   }
 
+  const stride = width * bpp;
+  const expectedSize = height * (stride + 1);
   let inflated: Buffer;
   try {
-    inflated = zlib.inflateSync(idatBuf);
+    inflated = zlib.inflateSync(idatBuf, { maxOutputLength: expectedSize + 64 });
   } catch {
     return null;
   }
 
-  const stride = width * bpp;
-  if (inflated.length < height * (stride + 1)) return null;
+  if (inflated.length < expectedSize) return null;
 
   const recon = new Uint8Array(height * stride);
   for (let y = 0; y < height; y += 1) {
@@ -251,6 +261,13 @@ export function decodePngRgba(
       rgba[o + 1] = recon[s + 1]!;
       rgba[o + 2] = recon[s + 2]!;
       rgba[o + 3] = 255;
+    } else if (colorType === 3 && palette) {
+      const pIdx = recon[i]!;
+      const pOff = pIdx * 3;
+      rgba[o] = pOff + 2 < palette.length ? palette[pOff]! : 0;
+      rgba[o + 1] = pOff + 2 < palette.length ? palette[pOff + 1]! : 0;
+      rgba[o + 2] = pOff + 2 < palette.length ? palette[pOff + 2]! : 0;
+      rgba[o + 3] = trns && pIdx < trns.length ? trns[pIdx]! : 255;
     } else if (colorType === 0) {
       const g = recon[i]!;
       rgba[o] = g;
@@ -473,6 +490,21 @@ export function runPixelForensics(
   height: number,
   rgba: Uint8Array
 ): PixelForensicsReport {
+  if (width < 8 || height < 8 || rgba.length < width * height * 4) {
+    return {
+      width,
+      height,
+      blocksAnalyzed: 0,
+      medianBlockError: 0,
+      maxBlockError: 0,
+      p95BlockError: 0,
+      outlierBlockCount: 0,
+      suspiciousRegions: [],
+      clonePairs: [],
+      signals: []
+    };
+  }
+
   const luma = new Float32Array(width * height);
   for (let i = 0; i < width * height; i += 1) {
     const o = i * 4;
@@ -520,6 +552,7 @@ export function runPixelForensics(
       if (!isOutlier[idx] || visited[idx]) continue;
 
       const queue: Array<[number, number]> = [[r, c]];
+      let qHead = 0;
       visited[idx] = 1;
       let minR = r;
       let maxR = r;
@@ -528,8 +561,9 @@ export function runPixelForensics(
       let peakErr = blockErrors[idx]!;
       let count = 0;
 
-      while (queue.length > 0) {
-        const [cr, cc] = queue.shift()!;
+      while (qHead < queue.length) {
+        const [cr, cc] = queue[qHead]!;
+        qHead += 1;
         count += 1;
         const e = blockErrors[cr * cols + cc]!;
         if (e > peakErr) peakErr = e;

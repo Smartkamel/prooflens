@@ -63,16 +63,16 @@ function scanPdfContentStream(
   streamIndex: number,
   hits: PdfHiddenTextHit[]
 ): void {
-  // 1. Detect white-on-white or near-white fill color (RGB >= 0.96 or Gray >= 0.96)
+  // 1. Detect white-on-white or near-white fill color (RGB >= 0.96, Gray >= 0.96, or CMYK <= 0.04)
   const whiteColorRe =
-    /(?:^|[\s\r\n])(?:(0?\.9[6-9]\d*|1(?:\.0+)?)\s+(0?\.9[6-9]\d*|1(?:\.0+)?)\s+(0?\.9[6-9]\d*|1(?:\.0+)?)\s+rg|(0?\.9[6-9]\d*|1(?:\.0+)?)\s+g)(?=[\s\r\n])/g;
+    /(?:^|[\s\r\n])(?:(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+rg|(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+g|(?:0(?:\.0[0-4]\d*)?)\s+(?:0(?:\.0[0-4]\d*)?)\s+(?:0(?:\.0[0-4]\d*)?)\s+(?:0(?:\.0[0-4]\d*)?)\s+k)(?=[\s\r\n])/g;
   let wm: RegExpExecArray | null;
   while ((wm = whiteColorRe.exec(content)) !== null) {
-    const tail = content.slice(wm.index, wm.index + 800);
+    const tail = content.slice(wm.index, wm.index + 2000);
     // Mask (...) PDF string literals so words like "grade g" or "401 k" inside text never trigger a color reset
     const maskedAfter = maskPdfStringLiterals(tail.slice(wm[0].length));
-    const endColor = maskedAfter.search(/\b(?:rg|g|RG|G|k|K)\b/);
-    const segment = endColor > 0 ? tail.slice(0, wm[0].length + endColor) : tail;
+    const endColor = maskedAfter.search(/\b(?:rg|g|RG|G|k|K|sc|scn|SC|SCN)\b/);
+    const segment = endColor >= 0 ? tail.slice(0, wm[0].length + endColor) : tail;
     const text = extractTextOperators(segment);
     if (text.length >= 4) {
       hits.push({
@@ -83,12 +83,15 @@ function scanPdfContentStream(
     }
   }
 
-  // 2. Detect PDF invisible text rendering mode (`3 Tr`)
+  // 2. Detect PDF invisible text rendering mode (`3 Tr`), stopping at next Tr reset or ET
   const trRe = /(?:^|[\s\r\n])3\s+Tr(?=[\s\r\n])/g;
   let tm: RegExpExecArray | null;
   while ((tm = trRe.exec(content)) !== null) {
-    const tail = content.slice(tm.index, tm.index + 600);
-    const text = extractTextOperators(tail);
+    const tail = content.slice(tm.index, tm.index + 2000);
+    const maskedAfter = maskPdfStringLiterals(tail.slice(tm[0].length));
+    const endTr = maskedAfter.search(/(?:^|[\s\r\n])(?:[0124567]\s+Tr|ET)(?=$|[\s\r\n])/);
+    const segment = endTr >= 0 ? tail.slice(0, tm[0].length + endTr) : tail;
+    const text = extractTextOperators(segment);
     if (text.length >= 4) {
       hits.push({
         kind: "invisible_render_mode",
@@ -98,14 +101,19 @@ function scanPdfContentStream(
     }
   }
 
-  // 3. Detect micro-font text (`Tf` size > 0 and <= 1.5pt)
+  // 3. Detect micro-font text (`Tf` size > 0 and <= 1.5pt), stopping at next Tf change or ET
   const tfRe = /\/[A-Za-z0-9_+.-]+\s+(0?\.\d+|1(?:\.[0-5]\d*)?)\s+Tf\b/g;
   let fm: RegExpExecArray | null;
   while ((fm = tfRe.exec(content)) !== null) {
     const size = Number.parseFloat(fm[1] ?? "0");
     if (size > 0 && size <= 1.5) {
-      const tail = content.slice(fm.index, fm.index + 600);
-      const text = extractTextOperators(tail);
+      const tail = content.slice(fm.index, fm.index + 2000);
+      const maskedAfter = maskPdfStringLiterals(tail.slice(fm[0].length));
+      const endTf = maskedAfter.search(
+        /(?:\/[A-Za-z0-9_+.-]+\s+[\d.]+\s+Tf\b|(?:^|[\s\r\n])ET(?=$|[\s\r\n]))/
+      );
+      const segment = endTf >= 0 ? tail.slice(0, fm[0].length + endTf) : tail;
+      const text = extractTextOperators(segment);
       if (text.length >= 4) {
         hits.push({
           kind: "micro_font",
@@ -173,6 +181,11 @@ export function inspectPdfForensics(bytes: Uint8Array): PdfForensicsReport {
   while (searchPos < latin.length && streamsScanned < 200) {
     const streamKw = latin.indexOf("stream", searchPos);
     if (streamKw === -1) break;
+    // Reject substrings inside "endstream" or ordinary words like "downstream"
+    if (streamKw > 0 && !/[\s>\]]/.test(latin[streamKw - 1]!)) {
+      searchPos = streamKw + 6;
+      continue;
+    }
     // Verify preceding dictionary window
     const dictStart = Math.max(0, streamKw - 400);
     const dictSlice = latin.slice(dictStart, streamKw);
@@ -200,10 +213,14 @@ export function inspectPdfForensics(bytes: Uint8Array): PdfForensicsReport {
     let decodedText: string | null = null;
     if (/\/FlateDecode\b/.test(dictSlice)) {
       try {
-        decodedText = zlib.inflateSync(rawSlice).toString("latin1");
+        decodedText = zlib
+          .inflateSync(rawSlice, { maxOutputLength: 10 * 1024 * 1024 })
+          .toString("latin1");
       } catch {
         try {
-          decodedText = zlib.inflateRawSync(rawSlice).toString("latin1");
+          decodedText = zlib
+            .inflateRawSync(rawSlice, { maxOutputLength: 10 * 1024 * 1024 })
+            .toString("latin1");
         } catch {
           decodedText = null;
         }

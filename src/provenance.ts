@@ -7,7 +7,7 @@ import type {
   QuantizationInfo
 } from "./types.js";
 
-// Standard IJG Annex K luminance quantization table (Q=50 baseline)
+// Standard IJG Annex K luminance quantization table (Q=50 baseline, row-major)
 const IJG_LUMA_BASE = [
   16, 11, 10, 16, 24, 40, 51, 61,
   12, 12, 14, 19, 26, 58, 60, 55,
@@ -17,6 +17,18 @@ const IJG_LUMA_BASE = [
   24, 35, 55, 64, 81, 104, 113, 92,
   49, 64, 78, 87, 103, 121, 120, 101,
   72, 92, 95, 98, 112, 100, 103, 99
+];
+
+// ITU-T T.81 JPEG DQT zig-zag scan order mapping zig-zag index -> row-major index
+const JPEG_ZIGZAG = [
+  0, 1, 8, 16, 9, 2, 3, 10,
+  17, 24, 32, 25, 18, 11, 4, 5,
+  12, 19, 26, 33, 40, 48, 41, 34,
+  27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36,
+  29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46,
+  53, 60, 61, 54, 47, 55, 62, 63
 ];
 
 const AI_SIGNATURE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
@@ -32,7 +44,7 @@ const AI_SIGNATURE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
 ];
 
 const EDITOR_SIGNATURE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
-  { label: "Adobe Photoshop", regex: /\bAdobe\s+Photoshop\b/i },
+  { label: "Adobe Photoshop", regex: /\bAdobe\s+Photoshop(?!\s+Lightroom)\b/i },
   { label: "Canva", regex: /\bCanva\b/i },
   { label: "GIMP", regex: /\bGIMP\b/i },
   { label: "Figma", regex: /\bFigma\b/i },
@@ -203,7 +215,8 @@ function estimateIjgQuality(table: number[]): { quality: number; exactStandard: 
     const scale = q < 50 ? Math.floor(5000 / q) : 200 - q * 2;
     let diff = 0;
     for (let i = 0; i < 64; i += 1) {
-      const expected = Math.max(1, Math.min(255, Math.floor((IJG_LUMA_BASE[i]! * scale + 50) / 100)));
+      const baseVal = IJG_LUMA_BASE[JPEG_ZIGZAG[i]!]!;
+      const expected = Math.max(1, Math.min(255, Math.floor((baseVal * scale + 50) / 100)));
       diff += Math.abs((table[i] ?? 0) - expected);
     }
     if (diff < bestDiff) {
@@ -269,13 +282,18 @@ export function inspectImageProvenance(bytes: Uint8Array): ImageProvenanceReport
       const segData = bytes.subarray(pos + 2, pos + segLen);
 
       if (marker === 0xe1) {
-        const header = readAscii(segData, 0, 29);
+        const header = readAscii(segData, 0, 35);
         if (header.startsWith("Exif") && segData.length > 6) {
           hasExif = true;
           exif = parseTiffExif(segData.subarray(6));
-        } else if (header.includes("http://ns.adobe.com/xap/1.0/")) {
+        } else if (
+          header.includes("http://ns.adobe.com/xap/1.0/") ||
+          header.includes("http://ns.adobe.com/xmp/extension/")
+        ) {
           hasXmp = true;
-          const xmpStr = Buffer.from(segData.subarray(29)).toString("utf8");
+          const nul = segData.indexOf(0);
+          const xmpBytes = nul >= 0 ? segData.subarray(nul + 1) : segData;
+          const xmpStr = Buffer.from(xmpBytes).toString("utf8");
           textCorpus.push(xmpStr);
         }
       } else if (marker === 0xeb) {
@@ -320,7 +338,7 @@ export function inspectImageProvenance(bytes: Uint8Array): ImageProvenanceReport
           }
           qPos += 64 * elemBytes;
         }
-      } else if (marker === 0xc0 || marker === 0xc2) {
+      } else if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
         if (segData.length >= 6) {
           height = readU16(segData, 1, false);
           width = readU16(segData, 3, false);
@@ -379,19 +397,40 @@ export function inspectImageProvenance(bytes: Uint8Array): ImageProvenanceReport
         }
       } else if (type === "iTXt") {
         const nul = chunkData.indexOf(0);
-        if (nul > 0) {
+        if (nul > 0 && nul + 3 <= chunkData.length) {
           const key = Buffer.from(chunkData.subarray(0, nul)).toString("latin1");
-          const rawStr = Buffer.from(chunkData.subarray(nul + 1)).toString("utf8");
-          if (key.includes("XML:com.adobe.xmp")) hasXmp = true;
-          textChunks.push({ key, preview: rawStr.replace(/\0/g, " ").trim().slice(0, 180) });
-          textCorpus.push(`${key}: ${rawStr}`);
+          const compFlag = chunkData[nul + 1] ?? 0;
+          const compMethod = chunkData[nul + 2] ?? 0;
+          const langEnd = chunkData.indexOf(0, nul + 3);
+          const transEnd = langEnd >= 0 ? chunkData.indexOf(0, langEnd + 1) : -1;
+          const textSlice =
+            transEnd >= 0 ? chunkData.subarray(transEnd + 1) : chunkData.subarray(nul + 1);
+          let val: string | null = null;
+          if (compFlag === 1 && compMethod === 0 && transEnd >= 0) {
+            try {
+              val = zlib
+                .inflateSync(textSlice, { maxOutputLength: 4 * 1024 * 1024 })
+                .toString("utf8");
+            } catch {
+              val = null;
+            }
+          } else {
+            val = Buffer.from(textSlice).toString("utf8");
+          }
+          if (val !== null) {
+            if (key.includes("XML:com.adobe.xmp")) hasXmp = true;
+            textChunks.push({ key, preview: val.replace(/\0/g, " ").trim().slice(0, 180) });
+            textCorpus.push(`${key}: ${val}`);
+          }
         }
       } else if (type === "zTXt") {
         const nul = chunkData.indexOf(0);
         if (nul > 0 && nul + 2 < chunkData.length) {
           const key = Buffer.from(chunkData.subarray(0, nul)).toString("latin1");
           try {
-            const inflated = zlib.inflateSync(chunkData.subarray(nul + 2)).toString("utf8");
+            const inflated = zlib
+              .inflateSync(chunkData.subarray(nul + 2), { maxOutputLength: 4 * 1024 * 1024 })
+              .toString("utf8");
             if (key.includes("XML:com.adobe.xmp")) hasXmp = true;
             textChunks.push({ key, preview: inflated.slice(0, 180) });
             textCorpus.push(`${key}: ${inflated}`);
@@ -414,7 +453,24 @@ export function inspectImageProvenance(bytes: Uint8Array): ImageProvenanceReport
       const dataEnd = Math.min(bytes.length, dataStart + len);
       const chunkData = bytes.subarray(dataStart, dataEnd);
 
-      if (fourcc === "EXIF") {
+      if (fourcc === "VP8X" && chunkData.length >= 10) {
+        width = 1 + (chunkData[4]! | (chunkData[5]! << 8) | (chunkData[6]! << 16));
+        height = 1 + (chunkData[7]! | (chunkData[8]! << 8) | (chunkData[9]! << 16));
+      } else if (
+        fourcc === "VP8 " &&
+        width === null &&
+        chunkData.length >= 10 &&
+        chunkData[3] === 0x9d &&
+        chunkData[4] === 0x01 &&
+        chunkData[5] === 0x2a
+      ) {
+        width = readU16(chunkData, 6, true) & 0x3fff;
+        height = readU16(chunkData, 8, true) & 0x3fff;
+      } else if (fourcc === "VP8L" && width === null && chunkData.length >= 5 && chunkData[0] === 0x2f) {
+        const bits = readU32(chunkData, 1, true);
+        width = (bits & 0x3fff) + 1;
+        height = ((bits >>> 14) & 0x3fff) + 1;
+      } else if (fourcc === "EXIF") {
         hasExif = true;
         const startOff = readAscii(chunkData, 0, 4) === "Exif" ? 6 : 0;
         exif = parseTiffExif(chunkData.subarray(startOff));

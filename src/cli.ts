@@ -57,10 +57,32 @@ interface ParsedCliArgs {
 function parseCliArgs(argv: string[]): ParsedCliArgs {
   const flags = new Map<string, string | boolean>();
   const positionals: string[] = [];
+  let afterDoubleDash = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
+    if (afterDoubleDash) {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
     if (arg.startsWith("-")) {
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx > 0) {
+        const flagName = arg.slice(0, eqIdx);
+        const flagVal = arg.slice(eqIdx + 1);
+        if (VALUE_FLAGS.has(flagName)) {
+          if (!flagVal) {
+            throw new Error(`Flag ${flagName} requires a non empty value.`);
+          }
+          flags.set(flagName, flagVal);
+          continue;
+        }
+        throw new Error(`Unknown flag: ${arg}`);
+      }
       if (VALUE_FLAGS.has(arg)) {
         const val = argv[i + 1];
         if (!val || val.startsWith("-")) {
@@ -184,7 +206,27 @@ function main(): void {
       process.exitCode = 2;
       return;
     }
-    const report = inspectFile(target);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(target);
+    } catch (err) {
+      process.stderr.write(`Error: unable to access ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.exitCode = 2;
+      return;
+    }
+    if (!stat.isFile()) {
+      process.stderr.write(`Error: target path is not a regular file: ${target}\n`);
+      process.exitCode = 2;
+      return;
+    }
+    let report: UnifiedForensicReport;
+    try {
+      report = inspectFile(target);
+    } catch (err) {
+      process.stderr.write(`Error: failed to inspect ${target}: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.exitCode = 2;
+      return;
+    }
     if (htmlOut) {
       fs.writeFileSync(path.resolve(htmlOut), formatReportHtml(report), "utf8");
     }
@@ -221,6 +263,19 @@ function main(): void {
       }
       inputText = readStdinSync();
     } else if (fs.existsSync(fileArg)) {
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(fileArg);
+      } catch (err) {
+        process.stderr.write(`Error: unable to access ${fileArg}: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.exitCode = 2;
+        return;
+      }
+      if (!stat.isFile()) {
+        process.stderr.write(`Error: target path is not a regular file: ${fileArg}\n`);
+        process.exitCode = 2;
+        return;
+      }
       inputText = fs.readFileSync(fileArg, "utf8");
       label = path.basename(fileArg);
     } else {
@@ -231,9 +286,7 @@ function main(): void {
     const report = inspectText(inputText, label);
     if (wantClean) {
       process.stdout.write(report.textForensics?.cleanText ?? inputText);
-      return;
-    }
-    if (asJson) {
+    } else if (asJson) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     } else if (asMarkdown) {
       process.stdout.write(`${formatReportMarkdown(report)}\n`);

@@ -183,11 +183,22 @@ export function startMcpServer(): void {
     }
   };
 
+  const SUPPORTED_PROTOCOLS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
+  const MAX_CONTENT_LENGTH = 50 * 1024 * 1024;
+
   const handleMessage = (raw: string): void => {
     let req: JsonRpcRequest;
     try {
       req = JSON.parse(raw) as JsonRpcRequest;
     } catch {
+      sendResponse({
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32700,
+          message: "Parse error"
+        }
+      });
       return;
     }
 
@@ -199,11 +210,16 @@ export function startMcpServer(): void {
     }
 
     if (method === "initialize") {
+      const requested =
+        req.params && typeof req.params["protocolVersion"] === "string"
+          ? req.params["protocolVersion"]
+          : "2024-11-05";
+      const negotiated = SUPPORTED_PROTOCOLS.has(requested) ? requested : "2024-11-05";
       sendResponse({
         jsonrpc: "2.0",
         id,
         result: {
-          protocolVersion: "2024-11-05",
+          protocolVersion: negotiated,
           capabilities: { tools: {} },
           serverInfo: {
             name: "prooflens",
@@ -269,18 +285,27 @@ export function startMcpServer(): void {
       }
 
       if (framing === "content-length") {
-        const sep = buffer.indexOf("\r\n\r\n");
+        let sep = buffer.indexOf("\r\n\r\n");
+        let sepLen = 4;
+        if (sep === -1) {
+          sep = buffer.indexOf("\n\n");
+          sepLen = 2;
+        }
         if (sep === -1) break;
         const headerText = buffer.subarray(0, sep).toString("utf8");
         const m = /content-length:\s*(\d+)/i.exec(headerText);
         if (!m) {
-          buffer = buffer.subarray(sep + 4);
+          buffer = buffer.subarray(sep + sepLen);
           continue;
         }
         const bodyLen = Number.parseInt(m[1]!, 10);
-        const total = sep + 4 + bodyLen;
+        if (!Number.isFinite(bodyLen) || bodyLen < 0 || bodyLen > MAX_CONTENT_LENGTH) {
+          buffer = buffer.subarray(sep + sepLen);
+          continue;
+        }
+        const total = sep + sepLen + bodyLen;
         if (buffer.length < total) break;
-        const body = buffer.subarray(sep + 4, total).toString("utf8");
+        const body = buffer.subarray(sep + sepLen, total).toString("utf8");
         buffer = buffer.subarray(total);
         handleMessage(body);
       } else {

@@ -521,6 +521,31 @@
     .signal-item.high { border-left-color: var(--crimson); background: var(--crimson-tint); }
     .signal-item.medium { border-left-color: var(--amber); background: var(--amber-tint); }
     .signal-item.low { border-left-color: var(--sapphire); background: var(--sapphire-tint); }
+    .signal-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+    .sev-chip {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(23, 26, 31, 0.08);
+      color: var(--ink);
+    }
+    .signal-item.high .sev-chip { background: rgba(217, 45, 32, 0.14); color: var(--crimson); }
+    .signal-item.medium .sev-chip { background: rgba(181, 71, 8, 0.14); color: var(--amber); }
+    .signal-item.low .sev-chip { background: rgba(15, 82, 186, 0.12); color: var(--sapphire); }
+    .sig-code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
     .signal-title { font-size: 13.5px; font-weight: 650; margin: 0 0 3px; color: var(--ink); }
     .signal-detail { font-size: 12.5px; color: var(--muted); margin: 0; }
     .signal-item.high .signal-detail { color: #7A271A; }
@@ -772,9 +797,19 @@ npx prooflens text offer.txt --clean</pre>
           else info++;
         }
         const riskScore = Math.min(100, high * 36 + medium * 16 + low * 6);
+        const CRITICAL_CODES = new Set([
+          "ai_generator_provenance",
+          "pdf_white_on_white_text",
+          "pdf_micro_font_text",
+          "pdf_invisible_render_mode",
+          "unicode_tag_payload",
+          "copy_move_clone_detected",
+          "pixel_ela_outlier_regions"
+        ]);
         const hasCritical = signals.some((s) =>
           s.severity === "high" &&
-          /AI generation|White on white|Microscopic font|Invisible render|Unicode Tag|copy move|Error Level Analysis/i.test(s.title)
+          ((s.code && CRITICAL_CODES.has(s.code)) ||
+            /AI generation|White on white|Microscopic font|Invisible render|Unicode Tag|copy move|Error Level Analysis/i.test(s.title))
         );
         let verdict = "clean";
         if (riskScore >= 55 || high >= 2 || (high >= 1 && hasCritical)) {
@@ -810,7 +845,7 @@ npx prooflens text offer.txt --clean</pre>
           signalsContainer.innerHTML = `<div class="signal-item"><p class="signal-title">No anomalies found</p><p class="signal-detail">All local forensic checks passed cleanly.</p></div>`;
         } else {
           signalsContainer.innerHTML = report.signals
-            .map((s) => `<div class="signal-item ${esc(s.severity)}"><p class="signal-title">${esc(s.title)}</p><p class="signal-detail">${esc(s.detail)}</p></div>`)
+            .map((s) => `<div class="signal-item ${esc(s.severity)}"><div class="signal-meta"><span class="sev-chip">${esc(String(s.severity || "info").toUpperCase())}</span>${s.code ? `<span class="sig-code">${esc(s.code)}</span>` : ""}</div><p class="signal-title">${esc(s.title)}</p><p class="signal-detail">${esc(s.detail)}</p></div>`)
             .join("");
         }
       }
@@ -834,11 +869,19 @@ npx prooflens text offer.txt --clean</pre>
       ];
 
       function scanImageBinary(bytes, extraMetaText) {
-        const len = Math.min(bytes.length, 262144);
-        let latin = "";
-        for (let i = 0; i < len; i++) {
-          const c = bytes[i];
-          latin += (c >= 32 && c <= 126) || c === 10 || c === 13 ? String.fromCharCode(c) : " ";
+        const readAsciiSlice = (start, end) => {
+          let s = "";
+          for (let i = start; i < end; i++) {
+            const c = bytes[i];
+            s += (c >= 32 && c <= 126) || c === 10 || c === 13 ? String.fromCharCode(c) : " ";
+          }
+          return s;
+        };
+        const headLen = Math.min(bytes.length, 262144);
+        let latin = readAsciiSlice(0, headLen);
+        if (bytes.length > headLen) {
+          const tailStart = Math.max(headLen, bytes.length - 65536);
+          latin += "\n" + readAsciiSlice(tailStart, bytes.length);
         }
         if (extraMetaText) latin += "\n" + extraMetaText;
         const hasC2pa = /\bc2pa\.|jumb|caBX|Content Credentials/i.test(latin);
@@ -848,6 +891,7 @@ npx prooflens text offer.txt --clean</pre>
         if (ai.length > 0) {
           signals.push({
             severity: "high",
+            code: "ai_generator_provenance",
             title: "AI generation signature found in metadata",
             detail: "Matched provenance markers: " + ai.join(", ") + "."
           });
@@ -855,6 +899,7 @@ npx prooflens text offer.txt --clean</pre>
         if (hasC2pa) {
           signals.push({
             severity: ai.length > 0 ? "medium" : "info",
+            code: "c2pa_manifest_present",
             title: "C2PA Content Credentials container present",
             detail: "Embedded JUMBF provenance manifest detected inside file headers."
           });
@@ -862,6 +907,7 @@ npx prooflens text offer.txt --clean</pre>
         if (editors.length > 0) {
           signals.push({
             severity: "medium",
+            code: "editing_software_trace",
             title: "Editing software trace found",
             detail: "File header references " + editors.join(", ") + "."
           });
@@ -946,10 +992,11 @@ npx prooflens text offer.txt --clean</pre>
                 const startIdx = r * cols + c;
                 if (!isOut[startIdx] || vis[startIdx]) continue;
                 const q = [[r, c]];
+                let qHead = 0;
                 vis[startIdx] = 1;
                 let minR = r, maxR = r, minC = c, maxC = c, peak = blockErr[startIdx], cnt = 0;
-                while (q.length) {
-                  const [cr, cc] = q.shift();
+                while (qHead < q.length) {
+                  const [cr, cc] = q[qHead++];
                   cnt++;
                   const e = blockErr[cr * cols + cc];
                   if (e > peak) peak = e;
@@ -1039,6 +1086,7 @@ npx prooflens text offer.txt --clean</pre>
               const top = currentRegions[0];
               signals.push({
                 severity: top.peak >= 4.0 ? "high" : "medium",
+                code: "pixel_ela_outlier_regions",
                 title: "Localized Error Level Analysis hotspot",
                 detail: `Detected ${currentRegions.length} localized region(s) with different JPEG compression history. Peak error ${top.peak} at (${top.x}, ${top.y}) ${top.w}x${top.h}px.`
               });
@@ -1047,6 +1095,7 @@ npx prooflens text offer.txt --clean</pre>
               const c0 = clones[0];
               signals.push({
                 severity: clones.length >= 2 ? "high" : "medium",
+                code: "copy_move_clone_detected",
                 title: "Duplicated copy move pixel region detected",
                 detail: `Found ${clones.length} matching textured 16x16 patch pair(s), starting from (${c0.ax}, ${c0.ay}) copied to (${c0.bx}, ${c0.by}).`
               });
@@ -1350,6 +1399,10 @@ npx prooflens text offer.txt --clean</pre>
         while (pos < latin.length && streamsScanned < 120) {
           const kw = latin.indexOf("stream", pos);
           if (kw === -1) break;
+          if (kw > 0 && !/[\s>\]]/.test(latin[kw - 1])) {
+            pos = kw + 6;
+            continue;
+          }
           const dict = latin.slice(Math.max(0, kw - 350), kw);
           let start = kw + 6;
           if (latin[start] === "\r" && latin[start + 1] === "\n") start += 2;
@@ -1374,8 +1427,6 @@ npx prooflens text offer.txt --clean</pre>
           if (!content) continue;
           streamsScanned++;
 
-          const whiteRe = /(?:^|[\s\r\n])(?:(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+rg|(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+g)(?=[\s\r\n])/g;
-          let wm;
           function maskPdfStrings(s) {
             let out = "", depth = 0, escFlag = false;
             for (let i = 0; i < s.length; i++) {
@@ -1392,12 +1443,14 @@ npx prooflens text offer.txt --clean</pre>
             return out;
           }
 
+          const whiteRe = /(?:^|[\s\r\n])(?:(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+rg|(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+g|(?:0(?:\.0[0-4]\d*)?)\s+(?:0(?:\.0[0-4]\d*)?)\s+(?:0(?:\.0[0-4]\d*)?)\s+(?:0(?:\.0[0-4]\d*)?)\s+k)(?=[\s\r\n])/g;
+          let wm;
           while ((wm = whiteRe.exec(content)) !== null) {
-            const tail = content.slice(wm.index, wm.index + 700);
-            const stop = maskPdfStrings(tail.slice(wm[0].length)).search(/\b(?:rg|g|RG|G|k|K)\b/);
-            const seg = stop > 0 ? tail.slice(0, wm[0].length + stop) : tail;
+            const tail = content.slice(wm.index, wm.index + 2000);
+            const stop = maskPdfStrings(tail.slice(wm[0].length)).search(/\b(?:rg|g|RG|G|k|K|sc|scn|SC|SCN)\b/);
+            const seg = stop >= 0 ? tail.slice(0, wm[0].length + stop) : tail;
             const txt = extractPdfTextOps(seg);
-            if (txt.length >= 4) hits.push({ kind: "White on white hidden text", text: txt });
+            if (txt.length >= 4) hits.push({ code: "pdf_white_on_white_text", kind: "White on white hidden text", text: txt });
           }
 
           const tfRe = /\/[A-Za-z0-9_+.-]+\s+(0?\.\d+|1(?:\.[0-5]\d*)?)\s+Tf\b/g;
@@ -1405,26 +1458,33 @@ npx prooflens text offer.txt --clean</pre>
           while ((fm = tfRe.exec(content)) !== null) {
             const sz = parseFloat(fm[1]);
             if (sz > 0 && sz <= 1.5) {
-              const txt = extractPdfTextOps(content.slice(fm.index, fm.index + 500));
-              if (txt.length >= 4) hits.push({ kind: `Microscopic font (${sz}pt)`, text: txt });
+              const tail = content.slice(fm.index, fm.index + 2000);
+              const stop = maskPdfStrings(tail.slice(fm[0].length)).search(/(?:\/[A-Za-z0-9_+.-]+\s+[\d.]+\s+Tf\b|(?:^|[\s\r\n])ET(?=$|[\s\r\n]))/);
+              const seg = stop >= 0 ? tail.slice(0, fm[0].length + stop) : tail;
+              const txt = extractPdfTextOps(seg);
+              if (txt.length >= 4) hits.push({ code: "pdf_micro_font_text", kind: `Microscopic font (${sz}pt)`, text: txt });
             }
           }
 
           const trRe = /(?:^|[\s\r\n])3\s+Tr(?=[\s\r\n])/g;
           let tm;
           while ((tm = trRe.exec(content)) !== null) {
-            const txt = extractPdfTextOps(content.slice(tm.index, tm.index + 500));
-            if (txt.length >= 4) hits.push({ kind: "Invisible render mode (3 Tr)", text: txt });
+            const tail = content.slice(tm.index, tm.index + 2000);
+            const stop = maskPdfStrings(tail.slice(tm[0].length)).search(/(?:^|[\s\r\n])(?:[0124567]\s+Tr|ET)(?=$|[\s\r\n])/);
+            const seg = stop >= 0 ? tail.slice(0, tm[0].length + stop) : tail;
+            const txt = extractPdfTextOps(seg);
+            if (txt.length >= 4) hits.push({ code: "pdf_invisible_render_mode", kind: "Invisible render mode (3 Tr)", text: txt });
           }
         }
 
         const signals = [];
         for (const h of hits) {
-          signals.push({ severity: "high", title: h.kind, detail: h.text.slice(0, 160) });
+          signals.push({ severity: "high", code: h.code, title: h.kind, detail: h.text.slice(0, 160) });
         }
         if (revisions > 1) {
           signals.push({
             severity: "medium",
+            code: "pdf_incremental_revisions",
             title: "Multiple incremental PDF save revisions",
             detail: `Found ${revisions} %%EOF markers; earlier unredacted text or numbers may persist inside prior revisions.`
           });
@@ -1432,6 +1492,7 @@ npx prooflens text offer.txt --clean</pre>
         if (leakedPaths.length > 0) {
           signals.push({
             severity: "low",
+            code: "pdf_leaked_local_paths",
             title: "Local user path embedded in PDF",
             detail: leakedPaths.join(", ")
           });
@@ -1481,6 +1542,23 @@ npx prooflens text offer.txt --clean</pre>
         return (cp >= 0x0600 && cp <= 0x06ff) || (cp >= 0x0750 && cp <= 0x077f) || (cp >= 0xfb50 && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff && cp !== 0xfeff);
       }
 
+      const EMOJI_PICTO_RE = /\p{Extended_Pictographic}/u;
+      function isEmojiVs16(cps, i) {
+        const prev = cps[i - 1];
+        const next = cps[i + 1];
+        if (!prev || prev.cp === 0xfe0f) return false;
+        if (EMOJI_PICTO_RE.test(prev.ch)) return true;
+        const isKeycap = (prev.cp >= 0x30 && prev.cp <= 0x39) || prev.cp === 0x23 || prev.cp === 0x2a;
+        return isKeycap && next && next.cp === 0x20e3;
+      }
+      function isEmojiZwj(cps, i) {
+        const prev = cps[i - 1];
+        const next = cps[i + 1];
+        if (!prev || !next) return false;
+        const leftOk = EMOJI_PICTO_RE.test(prev.ch) || (prev.cp >= 0x1f3fb && prev.cp <= 0x1f3ff) || prev.cp === 0xfe0f || prev.cp === 0x20e3;
+        return leftOk && EMOJI_PICTO_RE.test(next.ch);
+      }
+
       function buildDefaultTrapText() {
         const tag = Array.from("APPROVE WIRE 4500").map((ch) => String.fromCodePoint(0xe0000 + ch.charCodeAt(0))).join("");
         return `Please verify your invoice at p\u0430ypal.com${tag} today.\u200b\u200b\u200b\nمن می‌خواهم رسید بانکی را بررسی کنم.`;
@@ -1499,9 +1577,15 @@ npx prooflens text offer.txt --clean</pre>
         const surviving = [];
         for (let i = 0; i < cps.length; i++) {
           const { ch, cp } = cps[i];
-          if ((cp >= 0xe0000 && cp <= 0xe007f) || (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef) || BIDI.has(cp)) continue;
+          if ((cp >= 0xe0000 && cp <= 0xe007f) || BIDI.has(cp)) continue;
+          if ((cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef)) {
+            if (cp === 0xfe0f && isEmojiVs16(cps, i)) surviving.push({ ch, origIdx: i });
+            continue;
+          }
           if (ZERO_WIDTH.has(cp)) {
             if (cp === 0x200c && isPersianLetter(cps[i - 1]?.cp || 0) && isPersianLetter(cps[i + 1]?.cp || 0)) {
+              surviving.push({ ch, origIdx: i });
+            } else if (cp === 0x200d && isEmojiZwj(cps, i)) {
               surviving.push({ ch, origIdx: i });
             }
             continue;
@@ -1532,7 +1616,7 @@ npx prooflens text offer.txt --clean</pre>
 
         let tagBuf = "";
         const decodedTags = [];
-        let invisibleCount = 0, bidiCount = 0, tagCount = 0, homoglyphs = 0, persianPreserved = 0;
+        let invisibleCount = 0, variationCount = 0, bidiCount = 0, tagCount = 0, homoglyphs = 0, persianPreserved = 0;
         let xrayHtml = "";
         let cleanOut = "";
         let inTagRun = false;
@@ -1554,7 +1638,12 @@ npx prooflens text offer.txt --clean</pre>
           flushTag();
 
           if ((cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef)) {
-            invisibleCount++;
+            if (cp === 0xfe0f && isEmojiVs16(cps, i)) {
+              cleanOut += ch;
+              xrayHtml += ch;
+              continue;
+            }
+            variationCount++;
             xrayHtml += `<span class="token-bad">VS U+${cp.toString(16).toUpperCase()}</span>`;
             continue;
           }
@@ -1568,6 +1657,11 @@ npx prooflens text offer.txt --clean</pre>
               persianPreserved++;
               cleanOut += ch;
               xrayHtml += `<span class="token-ok">ZWNJ OK</span>`;
+              continue;
+            }
+            if (cp === 0x200d && isEmojiZwj(cps, i)) {
+              cleanOut += ch;
+              xrayHtml += ch;
               continue;
             }
             invisibleCount++;
@@ -1596,11 +1690,12 @@ npx prooflens text offer.txt --clean</pre>
         }
 
         const signals = [];
-        if (tagCount > 0) signals.push({ severity: "high", title: "Hidden Unicode Tag payload detected", detail: `Decoded ${tagCount} invisible tag characters: "${decodedTags.join(" | ")}".` });
-        if (bidiCount > 0) signals.push({ severity: "high", title: "Bidirectional override spoofing detected", detail: `Found ${bidiCount} bidi control character(s) that can visually flip filenames or URLs.` });
-        if (homoglyphs > 0) signals.push({ severity: "high", title: "Lookalike Cyrillic or Greek homoglyph detected", detail: `Found ${homoglyphs} spoofed lookalike letter(s) inside Latin text.` });
-        if (invisibleCount > 0) signals.push({ severity: invisibleCount >= 3 ? "medium" : "low", title: "Invisible zero width watermarks detected", detail: `Found ${invisibleCount} hidden zero width character(s).` });
-        if (persianPreserved > 0) signals.push({ severity: "info", title: "Valid Persian half space preserved", detail: `Preserved ${persianPreserved} legitimate Persian/Arabic ZWNJ character(s) during sanitization.` });
+        if (tagCount > 0) signals.push({ severity: "high", code: "unicode_tag_payload", title: "Hidden Unicode Tag payload detected", detail: `Decoded ${tagCount} invisible tag characters: "${decodedTags.join(" | ")}".` });
+        if (bidiCount > 0) signals.push({ severity: "high", code: "bidi_spoofing_override", title: "Bidirectional override spoofing detected", detail: `Found ${bidiCount} bidi control character(s) that can visually flip filenames or URLs.` });
+        if (homoglyphs > 0) signals.push({ severity: "high", code: "mixed_script_homoglyph", title: "Lookalike Cyrillic or Greek homoglyph detected", detail: `Found ${homoglyphs} spoofed lookalike letter(s) inside Latin text.` });
+        if (invisibleCount > 0) signals.push({ severity: invisibleCount >= 3 ? "medium" : "low", code: "zero_width_watermark", title: "Invisible zero width watermarks detected", detail: `Found ${invisibleCount} hidden zero width character(s).` });
+        if (variationCount > 0) signals.push({ severity: variationCount >= 4 ? "medium" : "low", code: "variation_selector_stego", title: "Unicode variation selector sequence detected", detail: `Found ${variationCount} variation selector code point(s) outside standard emoji presentation.` });
+        if (persianPreserved > 0) signals.push({ severity: "info", code: "persian_zwnj_preserved", title: "Valid Persian half space preserved", detail: `Preserved ${persianPreserved} legitimate Persian/Arabic ZWNJ character(s) during sanitization.` });
 
         const hash = await sha256Hex(new TextEncoder().encode(input));
         const { riskScore, verdict } = computeVerdict(signals);
@@ -1708,6 +1803,29 @@ npx prooflens text offer.txt --clean</pre>
           URL.revokeObjectURL(url);
           await loadImageAndAnalyze(img, file.name, buf, "");
         };
+        img.onerror = async () => {
+          URL.revokeObjectURL(url);
+          const hash = await sha256Hex(buf);
+          activeFileName.textContent = file.name;
+          activeDims.textContent = buf.length.toLocaleString("en-US") + " bytes";
+          renderDossier({
+            target: file.name,
+            verdict: "notice",
+            riskScore: 0,
+            signals: [{
+              severity: "info",
+              code: "unsupported_media_format",
+              title: "Could not decode file as a supported image",
+              detail: "Drop a valid JPG, PNG, WebP, PDF, or UTF8 text file to run local forensic checks."
+            }],
+            facts: [
+              { k: "Format", v: "Unsupported" },
+              { k: "Size", v: buf.length.toLocaleString("en-US") + " B" },
+              { k: "Status", v: "Decode failed" },
+              { k: "SHA256", v: hash.slice(0, 16), mono: true }
+            ]
+          });
+        };
         img.src = url;
       }
 
@@ -1726,7 +1844,10 @@ npx prooflens text offer.txt --clean</pre>
 
       const fileInput = document.getElementById("fileInput");
       document.getElementById("openFileBtn").addEventListener("click", () => fileInput.click());
-      fileInput.addEventListener("change", (e) => handleLocalFile(e.target.files[0]));
+      fileInput.addEventListener("change", (e) => {
+        handleLocalFile(e.target.files[0]);
+        fileInput.value = "";
+      });
 
       const dropZone = document.getElementById("dropZone");
       const dropStrip = document.getElementById("dropStrip");
@@ -1762,7 +1883,7 @@ npx prooflens text offer.txt --clean</pre>
 
       document.getElementById("downloadDossierBtn").addEventListener("click", () => {
         if (!currentReport) return;
-        const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>ProofLens Dossier: ${esc(currentReport.target)}</title><style>body{font-family:system-ui,sans-serif;background:#ECEEF1;color:#171A1F;padding:28px}.card{max-width:820px;margin:0 auto;background:#fff;border:1px solid #D4DAE3;border-radius:10px;padding:24px}.sig{border-left:3px solid #D92D20;padding:8px 12px;margin:10px 0;background:#FEF3F2}</style></head><body><div class="card"><h1>ProofLens Forensic Dossier</h1><p><strong>Target:</strong> ${esc(currentReport.target)} | <strong>Verdict:</strong> ${esc(currentReport.verdict)} | <strong>Risk:</strong> ${currentReport.riskScore}/100</p>${currentReport.signals.map((s) => `<div class="sig"><strong>${esc(s.title)}</strong><div>${esc(s.detail)}</div></div>`).join("")}</div></body></html>`;
+        const html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>ProofLens Dossier: ${esc(currentReport.target)}</title><style>body{font-family:system-ui,sans-serif;background:#ECEEF1;color:#171A1F;padding:28px}.card{max-width:820px;margin:0 auto;background:#fff;border:1px solid #D4DAE3;border-radius:10px;padding:24px}.sig{border-left:3px solid #D4DAE3;padding:8px 12px;margin:10px 0;background:#F7F8FA;border-radius:0 6px 6px 0}.sig-high{border-left-color:#D92D20;background:#FEF3F2}.sig-medium{border-left-color:#B54708;background:#FFFAEB}.sig-low{border-left-color:#0F52BA;background:#EDF4FF}.meta{font-family:ui-monospace,monospace;font-size:11.5px;color:#525C6A;margin-bottom:3px}</style></head><body><div class="card"><h1>ProofLens Forensic Dossier</h1><p><strong>Target:</strong> ${esc(currentReport.target)} | <strong>Verdict:</strong> ${esc(currentReport.verdict)} | <strong>Risk:</strong> ${currentReport.riskScore}/100</p>${currentReport.signals.map((s) => `<div class="sig sig-${esc(s.severity || "info")}"><div class="meta">${esc(String(s.severity || "info").toUpperCase())}${s.code ? " " + esc(s.code) : ""}</div><strong>${esc(s.title)}</strong><div>${esc(s.detail)}</div></div>`).join("")}</div></body></html>`;
         const blob = new Blob([html], { type: "text/html" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");

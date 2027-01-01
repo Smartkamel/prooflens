@@ -42,4 +42,19 @@ describe("hidden text and watermark forensics", () => {
     expect(rep.homoglyphCount).toBe(3);
     expect(rep.cleanText).toBe("Visit paypal.com or paypal.com or paypal.com now.");
   });
+
+  test("preserves standard emoji presentation selectors and ZWJ sequences while still catching stego", () => {
+    const normalEmojis = "Shipped cleanly \u2764\ufe0f \u26a0\ufe0f 1\ufe0f\u20e3 \ud83e\uddd1\u200d\ud83d\udcbb \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66";
+    const cleanRep = inspectTextForensics(normalEmojis);
+    expect(cleanRep.signals.length).toBe(0);
+    expect(cleanRep.variationSelectorCount).toBe(0);
+    expect(cleanRep.invisibleCount).toBe(0);
+    expect(cleanRep.cleanText).toBe(normalEmojis);
+
+    const stego = "hello\ufe0f world\udb40\udd00\udb40\udd01 pay\u200dpal \u2764\ufe0f\ufe0f";
+    const stegoRep = inspectTextForensics(stego);
+    expect(stegoRep.variationSelectorCount).toBe(4);
+    expect(stegoRep.invisibleCount).toBe(1);
+    expect(stegoRep.cleanText).toBe("hello world paypal \u2764\ufe0f");
+  });
 });
