@@ -199,21 +199,30 @@ export function inspectTextForensics(input: string): TextForensicsReport {
   }
   flushTagBuffer();
 
-  // 5. Mixed-script homoglyph detection inside Latin-containing tokens
+  // 5. Mixed-script homoglyph detection on invisible-stripped text so interleaved
+  // zero-width characters (e.g. "\u0440\u200baypal.com") cannot split tokens to evade detection,
+  // and exact span slicing replaces every occurrence without substring collisions.
+  const strippedText = cleanChars.join("");
   const homoglyphWords: Array<{ word: string; scripts: string[]; index: number }> = [];
   let homoglyphCount = 0;
   const wordRegex = /[\p{L}\p{N}_.-]+/gu;
+  const cleanParts: string[] = [];
+  let lastCleanIdx = 0;
   let wm: RegExpExecArray | null;
-  while ((wm = wordRegex.exec(input)) !== null) {
+
+  while ((wm = wordRegex.exec(strippedText)) !== null) {
     const word = wm[0];
     const hasLatin = /[A-Za-z]/.test(word);
     if (!hasLatin) continue;
+
     const foundScripts = new Set<string>();
+    let normalizedWord = "";
     for (const ch of word) {
       const conf = CONFUSABLE_MAP[ch];
       if (conf) {
         foundScripts.add(conf.script);
         homoglyphCount += 1;
+        normalizedWord += conf.latin;
         if (findings.length < 100) {
           findings.push({
             index: wm.index,
@@ -224,26 +233,24 @@ export function inspectTextForensics(input: string): TextForensicsReport {
             context: word
           });
         }
+      } else {
+        normalizedWord += ch;
       }
     }
+
     if (foundScripts.size > 0) {
       homoglyphWords.push({
         word,
         scripts: ["Latin", ...Array.from(foundScripts)],
         index: wm.index
       });
+      cleanParts.push(strippedText.slice(lastCleanIdx, wm.index));
+      cleanParts.push(normalizedWord);
+      lastCleanIdx = wm.index + word.length;
     }
   }
-
-  // Normalize confusable homoglyphs in cleanText only within mixed Latin tokens
-  let cleanText = cleanChars.join("");
-  for (const hw of homoglyphWords) {
-    let fixed = "";
-    for (const ch of hw.word) {
-      fixed += CONFUSABLE_MAP[ch]?.latin ?? ch;
-    }
-    cleanText = cleanText.replace(hw.word, fixed);
-  }
+  cleanParts.push(strippedText.slice(lastCleanIdx));
+  const cleanText = cleanParts.join("");
 
   const signals: ForensicSignal[] = [];
 

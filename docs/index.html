@@ -581,7 +581,7 @@
     <section class="intro-bar">
       <div>
         <h1>Verify photos, bank receipts, PDFs, and hidden text without uploading a single byte</h1>
-        <p>Drop any screenshot, photo, or document onto the light table below, or test the three built in cases to see Error Level Analysis, C2PA AI credentials, copy move clones, and hidden prompt traps live.</p>
+        <p>Drop any screenshot, photo, or document onto the light table below, or test the four built in cases to see Error Level Analysis, C2PA AI credentials, copy move clones, and hidden prompt traps live.</p>
       </div>
     </section>
 
@@ -772,10 +772,14 @@ npx prooflens text offer.txt --clean</pre>
           else info++;
         }
         const riskScore = Math.min(100, high * 36 + medium * 16 + low * 6);
+        const hasCritical = signals.some((s) =>
+          s.severity === "high" &&
+          /AI generation|White on white|Microscopic font|Invisible render|Unicode Tag|copy move|Error Level Analysis/i.test(s.title)
+        );
         let verdict = "clean";
-        if (riskScore >= 55 || high >= 2 || (high >= 1 && signals.some((s) => s.severity === "high"))) {
+        if (riskScore >= 55 || high >= 2 || (high >= 1 && hasCritical)) {
           verdict = "tampered_or_synthetic";
-        } else if (riskScore >= 24) {
+        } else if (riskScore >= 24 || high >= 1) {
           verdict = "suspicious";
         } else if (riskScore >= 6 || medium >= 1 || low >= 1) {
           verdict = "notice";
@@ -1304,12 +1308,29 @@ npx prooflens text offer.txt --clean</pre>
         return out;
       }
 
+      function unescapePdfStr(raw) {
+        return raw
+          .replace(/\\n/g, "\n")
+          .replace(/\\r/g, "\r")
+          .replace(/\\t/g, "\t")
+          .replace(/\\\(/g, "(")
+          .replace(/\\\)/g, ")")
+          .replace(/\\\\/g, "\\");
+      }
+
       function extractPdfTextOps(slice) {
         const parts = [];
-        const re = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g;
+        const singleRe = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g;
         let m;
-        while ((m = re.exec(slice)) !== null) parts.push(m[1]);
-        return parts.join(" ").replace(/\s+/g, " ").trim();
+        while ((m = singleRe.exec(slice)) !== null) parts.push(unescapePdfStr(m[1]));
+        const arrRe = /\[([^\]]+)\]\s*TJ/g;
+        while ((m = arrRe.exec(slice)) !== null) {
+          const inner = m[1];
+          const strRe = /\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
+          let sm;
+          while ((sm = strRe.exec(inner)) !== null) parts.push(unescapePdfStr(sm[1]));
+        }
+        return parts.join("").replace(/\s+/g, " ").trim();
       }
 
       async function inspectPdfClient(bytes, filename) {
@@ -1355,9 +1376,25 @@ npx prooflens text offer.txt --clean</pre>
 
           const whiteRe = /(?:^|[\s\r\n])(?:(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+rg|(?:0?\.9[6-9]\d*|1(?:\.0+)?)\s+g)(?=[\s\r\n])/g;
           let wm;
+          function maskPdfStrings(s) {
+            let out = "", depth = 0, escFlag = false;
+            for (let i = 0; i < s.length; i++) {
+              const ch = s[i];
+              if (depth > 0) {
+                if (escFlag) escFlag = false;
+                else if (ch === "\\") escFlag = true;
+                else if (ch === "(") depth++;
+                else if (ch === ")") depth--;
+                out += " ";
+              } else if (ch === "(") { depth = 1; out += " "; }
+              else out += ch;
+            }
+            return out;
+          }
+
           while ((wm = whiteRe.exec(content)) !== null) {
             const tail = content.slice(wm.index, wm.index + 700);
-            const stop = tail.slice(wm[0].length).search(/\b(?:rg|g|RG|G)\b/);
+            const stop = maskPdfStrings(tail.slice(wm[0].length)).search(/\b(?:rg|g|RG|G|k|K)\b/);
             const seg = stop > 0 ? tail.slice(0, wm[0].length + stop) : tail;
             const txt = extractPdfTextOps(seg);
             if (txt.length >= 4) hits.push({ kind: "White on white hidden text", text: txt });
@@ -1428,16 +1465,20 @@ npx prooflens text offer.txt --clean</pre>
         });
       }
 
-      // ---- TEXT FORENSICS (PERSIAN ZWNJ AWARE) ----
+      // ---- TEXT FORENSICS (PERSIAN ZWNJ AWARE + INTERLEAVED HOMOGLYPH HARDENED) ----
       const CONFUSABLES = {
         "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
-        "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u03b1": "a", "\u03bf": "o"
+        "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0455": "s", "\u0410": "A",
+        "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H",
+        "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0425": "X",
+        "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u0391": "A", "\u0392": "B",
+        "\u0395": "E", "\u039f": "O"
       };
-      const ZERO_WIDTH = new Set([0x00ad, 0x034f, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x2060, 0xfeff]);
+      const ZERO_WIDTH = new Set([0x00ad, 0x034f, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xfeff]);
       const BIDI = new Set([0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
 
       function isPersianLetter(cp) {
-        return (cp >= 0x0600 && cp <= 0x06ff) || (cp >= 0x0750 && cp <= 0x077f);
+        return (cp >= 0x0600 && cp <= 0x06ff) || (cp >= 0x0750 && cp <= 0x077f) || (cp >= 0xfb50 && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff && cp !== 0xfeff);
       }
 
       function buildDefaultTrapText() {
@@ -1453,14 +1494,52 @@ npx prooflens text offer.txt --clean</pre>
         const cps = [];
         for (const ch of input) cps.push({ ch, cp: ch.codePointAt(0) });
 
+        // Pass 1: identify surviving characters & build stripped string so interleaved
+        // zero-width characters cannot hide mixed-script homoglyphs
+        const surviving = [];
+        for (let i = 0; i < cps.length; i++) {
+          const { ch, cp } = cps[i];
+          if ((cp >= 0xe0000 && cp <= 0xe007f) || (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef) || BIDI.has(cp)) continue;
+          if (ZERO_WIDTH.has(cp)) {
+            if (cp === 0x200c && isPersianLetter(cps[i - 1]?.cp || 0) && isPersianLetter(cps[i + 1]?.cp || 0)) {
+              surviving.push({ ch, origIdx: i });
+            }
+            continue;
+          }
+          surviving.push({ ch, origIdx: i });
+        }
+
+        const strippedStr = surviving.map((s) => s.ch).join("");
+        const spoofedOrigIndices = new Set();
+        const wordRe = /[\p{L}\p{N}_.-]+/gu;
+        const unitToSurv = [];
+        for (let si = 0; si < surviving.length; si++) {
+          for (let u = 0; u < surviving[si].ch.length; u++) unitToSurv.push(si);
+        }
+        let wm;
+        while ((wm = wordRe.exec(strippedStr)) !== null) {
+          const word = wm[0];
+          if (!/[A-Za-z]/.test(word)) continue;
+          let off = wm.index;
+          for (const ch of word) {
+            if (CONFUSABLES[ch]) {
+              const si = unitToSurv[off];
+              if (si !== undefined) spoofedOrigIndices.add(surviving[si].origIdx);
+            }
+            off += ch.length;
+          }
+        }
+
         let tagBuf = "";
         const decodedTags = [];
         let invisibleCount = 0, bidiCount = 0, tagCount = 0, homoglyphs = 0, persianPreserved = 0;
         let xrayHtml = "";
         let cleanOut = "";
+        let inTagRun = false;
 
         const flushTag = () => {
           if (tagBuf) { decodedTags.push(tagBuf); tagBuf = ""; }
+          inTagRun = false;
         };
 
         for (let i = 0; i < cps.length; i++) {
@@ -1469,11 +1548,16 @@ npx prooflens text offer.txt --clean</pre>
             tagCount++;
             const ascii = cp - 0xe0000;
             if (ascii >= 32 && ascii <= 126) tagBuf += String.fromCharCode(ascii);
-            if (tagCount === 1) xrayHtml += `<span class="token-bad">TAG PAYLOAD</span>`;
+            if (!inTagRun) { xrayHtml += `<span class="token-bad">TAG PAYLOAD</span>`; inTagRun = true; }
             continue;
           }
           flushTag();
 
+          if ((cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef)) {
+            invisibleCount++;
+            xrayHtml += `<span class="token-bad">VS U+${cp.toString(16).toUpperCase()}</span>`;
+            continue;
+          }
           if (BIDI.has(cp)) {
             bidiCount++;
             xrayHtml += `<span class="token-bad">BIDI U+${cp.toString(16).toUpperCase()}</span>`;
@@ -1490,15 +1574,11 @@ npx prooflens text offer.txt --clean</pre>
             xrayHtml += `<span class="token-bad">U+${cp.toString(16).toUpperCase().padStart(4, "0")}</span>`;
             continue;
           }
-          if (CONFUSABLES[ch]) {
-            const prevAscii = /[A-Za-z]/.test(cps[i - 1]?.ch || "");
-            const nextAscii = /[A-Za-z]/.test(cps[i + 1]?.ch || "");
-            if (prevAscii || nextAscii) {
-              homoglyphs++;
-              cleanOut += CONFUSABLES[ch];
-              xrayHtml += `<span class="token-bad">${esc(ch)} (LOOKALIKE "${CONFUSABLES[ch]}")</span>`;
-              continue;
-            }
+          if (spoofedOrigIndices.has(i) && CONFUSABLES[ch]) {
+            homoglyphs++;
+            cleanOut += CONFUSABLES[ch];
+            xrayHtml += `<span class="token-bad">${esc(ch)} (LOOKALIKE "${CONFUSABLES[ch]}")</span>`;
+            continue;
           }
           cleanOut += ch;
           xrayHtml += ch === "\n" ? "<br />" : esc(ch);

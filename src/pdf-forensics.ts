@@ -31,6 +31,33 @@ function extractTextOperators(slice: string): string {
   return parts.join("").replace(/\s+/g, " ").trim();
 }
 
+function maskPdfStringLiterals(slice: string): string {
+  let out = "";
+  let depth = 0;
+  let escaped = false;
+  for (let i = 0; i < slice.length; i += 1) {
+    const ch = slice[i]!;
+    if (depth > 0) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+      }
+      out += " ";
+    } else if (ch === "(") {
+      depth = 1;
+      out += " ";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function scanPdfContentStream(
   content: string,
   streamIndex: number,
@@ -42,8 +69,9 @@ function scanPdfContentStream(
   let wm: RegExpExecArray | null;
   while ((wm = whiteColorRe.exec(content)) !== null) {
     const tail = content.slice(wm.index, wm.index + 800);
-    // Stop at next non-white color switch if present
-    const endColor = tail.slice(wm[0].length).search(/\b(?:rg|g|RG|G|k|K)\b/);
+    // Mask (...) PDF string literals so words like "grade g" or "401 k" inside text never trigger a color reset
+    const maskedAfter = maskPdfStringLiterals(tail.slice(wm[0].length));
+    const endColor = maskedAfter.search(/\b(?:rg|g|RG|G|k|K)\b/);
     const segment = endColor > 0 ? tail.slice(0, wm[0].length + endColor) : tail;
     const text = extractTextOperators(segment);
     if (text.length >= 4) {

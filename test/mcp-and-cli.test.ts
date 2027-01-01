@@ -35,6 +35,17 @@ describe("CLI and stdio MCP server", () => {
       const parsed = JSON.parse(inspectGate.stdout) as { format: string; verdict: string };
       expect(parsed.format).toBe("pdf");
       expect(parsed.verdict).toBe("tampered_or_synthetic");
+
+      const flagsFirst = runCli(["inspect", "--fail-on", "suspicious", "--json", tmpPdf]);
+      expect(flagsFirst.status).toBe(1);
+      const parsedFirst = JSON.parse(flagsFirst.stdout) as { format: string; verdict: string };
+      expect(parsedFirst.format).toBe("pdf");
+
+      const badThreshold = runCli(["inspect", tmpPdf, "--fail-on", "bogus"]);
+      expect(badThreshold.status).toBe(2);
+
+      const unknownFlag = runCli(["inspect", tmpPdf, "--not-a-real-flag"]);
+      expect(unknownFlag.status).toBe(2);
     } finally {
       fs.unlinkSync(tmpPdf);
     }

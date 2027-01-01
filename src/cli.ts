@@ -19,7 +19,7 @@ function printHelp(): void {
     "",
     "Usage:",
     "  prooflens inspect <file> [--json] [--markdown] [--html <out.html>] [--fail-on <notice|suspicious|tampered>]",
-    "  prooflens text [file] [--stdin] [--clean] [--json] [--markdown]",
+    "  prooflens text [file] [--stdin] [--clean] [--json] [--markdown] [--fail-on <notice|suspicious|tampered>]",
     "  prooflens demo [--html <out.html>] [--json]",
     "  prooflens mcp",
     "  prooflens --version",
@@ -35,23 +35,75 @@ const VERDICT_RANK: Record<ForensicVerdict, number> = {
   tampered_or_synthetic: 3
 };
 
+const VALID_FAIL_ON = new Set(["notice", "suspicious", "tampered", "tampered_or_synthetic"]);
+const VALUE_FLAGS = new Set(["--html", "--fail-on"]);
+const BOOLEAN_FLAGS = new Set([
+  "--json",
+  "--markdown",
+  "--stdin",
+  "--clean",
+  "--help",
+  "-h",
+  "--version",
+  "-v"
+]);
+
+interface ParsedCliArgs {
+  command: string;
+  positionals: string[];
+  flags: Map<string, string | boolean>;
+}
+
+function parseCliArgs(argv: string[]): ParsedCliArgs {
+  const flags = new Map<string, string | boolean>();
+  const positionals: string[] = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg.startsWith("-")) {
+      if (VALUE_FLAGS.has(arg)) {
+        const val = argv[i + 1];
+        if (!val || val.startsWith("-")) {
+          throw new Error(`Flag ${arg} requires a value.`);
+        }
+        flags.set(arg, val);
+        i += 1;
+      } else if (BOOLEAN_FLAGS.has(arg)) {
+        flags.set(arg, true);
+      } else {
+        throw new Error(`Unknown flag: ${arg}`);
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+
+  return {
+    command: positionals[0] ?? "",
+    positionals: positionals.slice(1),
+    flags
+  };
+}
+
+function validateFailOn(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw.toLowerCase();
+  if (!VALID_FAIL_ON.has(normalized)) {
+    throw new Error(
+      `Invalid --fail-on threshold "${raw}". Expected notice, suspicious, or tampered.`
+    );
+  }
+  return normalized;
+}
+
 function shouldFail(report: UnifiedForensicReport, failOn: string | undefined): boolean {
   if (!failOn) return false;
-  const normalized = failOn.toLowerCase();
-  if (normalized === "notice") return VERDICT_RANK[report.verdict] >= 1;
-  if (normalized === "suspicious") return VERDICT_RANK[report.verdict] >= 2;
-  if (normalized === "tampered" || normalized === "tampered_or_synthetic") {
+  if (failOn === "notice") return VERDICT_RANK[report.verdict] >= 1;
+  if (failOn === "suspicious") return VERDICT_RANK[report.verdict] >= 2;
+  if (failOn === "tampered" || failOn === "tampered_or_synthetic") {
     return VERDICT_RANK[report.verdict] >= 3;
   }
   return false;
-}
-
-function getFlagValue(args: string[], flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  if (idx !== -1 && idx + 1 < args.length) {
-    return args[idx + 1];
-  }
-  return undefined;
 }
 
 function readStdinSync(): string {
@@ -59,22 +111,43 @@ function readStdinSync(): string {
 }
 
 function main(): void {
-  const args = process.argv.slice(2);
-  if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
+  const rawArgs = process.argv.slice(2);
+  if (rawArgs.length === 0) {
     printHelp();
     return;
   }
-  if (args.includes("--version") || args.includes("-v")) {
+
+  let parsed: ParsedCliArgs;
+  let failOn: string | undefined;
+  try {
+    parsed = parseCliArgs(rawArgs);
+    const rawFailOn = parsed.flags.get("--fail-on");
+    failOn = validateFailOn(typeof rawFailOn === "string" ? rawFailOn : undefined);
+  } catch (err) {
+    process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exitCode = 2;
+    return;
+  }
+
+  if (parsed.flags.has("--help") || parsed.flags.has("-h")) {
+    printHelp();
+    return;
+  }
+  if (parsed.flags.has("--version") || parsed.flags.has("-v")) {
     process.stdout.write(`${PROOFLENS_VERSION}\n`);
     return;
   }
 
-  const cmd = args[0]!;
-  const rest = args.slice(1);
-  const asJson = rest.includes("--json");
-  const asMarkdown = rest.includes("--markdown");
-  const htmlOut = getFlagValue(rest, "--html");
-  const failOn = getFlagValue(rest, "--fail-on");
+  const cmd = parsed.command;
+  if (!cmd) {
+    printHelp();
+    return;
+  }
+
+  const asJson = parsed.flags.has("--json");
+  const asMarkdown = parsed.flags.has("--markdown");
+  const rawHtml = parsed.flags.get("--html");
+  const htmlOut = typeof rawHtml === "string" ? rawHtml : undefined;
 
   if (cmd === "mcp") {
     startMcpServer();
@@ -100,7 +173,7 @@ function main(): void {
   }
 
   if (cmd === "inspect") {
-    const target = rest.find((a) => !a.startsWith("--"));
+    const target = parsed.positionals[0];
     if (!target) {
       process.stderr.write("Error: prooflens inspect requires a file path.\n");
       process.exitCode = 2;
@@ -132,13 +205,20 @@ function main(): void {
   }
 
   if (cmd === "text") {
-    const useStdin = rest.includes("--stdin");
-    const wantClean = rest.includes("--clean");
-    const fileArg = rest.find((a) => !a.startsWith("--"));
+    const useStdin = parsed.flags.has("--stdin");
+    const wantClean = parsed.flags.has("--clean");
+    const fileArg = parsed.positionals[0];
     let inputText = "";
     let label = "stdin";
 
     if (useStdin || !fileArg) {
+      if (!useStdin && process.stdin.isTTY) {
+        process.stderr.write(
+          "Error: prooflens text requires a file path, inline text, or piped stdin.\n"
+        );
+        process.exitCode = 2;
+        return;
+      }
       inputText = readStdinSync();
     } else if (fs.existsSync(fileArg)) {
       inputText = fs.readFileSync(fileArg, "utf8");

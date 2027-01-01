@@ -34,4 +34,12 @@ describe("hidden text and watermark forensics", () => {
     expect(rep.persianZwnjPreserved).toBe(2);
     expect(rep.cleanText).toBe(clean);
   });
+
+  test("catches interleaved zero width plus Cyrillic homoglyph evasion and repeated spoofed domains", () => {
+    const evasive = "Visit \u0440\u200baypal.com or p\u0430ypal.com or p\u0430ypal.com now.";
+    const rep = inspectTextForensics(evasive);
+    expect(rep.invisibleCount).toBe(1);
+    expect(rep.homoglyphCount).toBe(3);
+    expect(rep.cleanText).toBe("Visit paypal.com or paypal.com or paypal.com now.");
+  });
 });
