@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/Smartkamel/prooflens/actions/workflows/ci.yml/badge.svg)](https://github.com/Smartkamel/prooflens/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/prooflens?color=0F52BA)](https://www.npmjs.com/package/prooflens)
+[![ProofLens MCP server](https://glama.ai/mcp/servers/Smartkamel/prooflens/badges/score.svg)](https://glama.ai/mcp/servers/Smartkamel/prooflens)
 [![License: MIT](https://img.shields.io/badge/License-MIT-067647.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0F52BA.svg)](package.json)
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-smartkamel-prooflens-9ba38dcb/badge.svg)](https://www.tensorblock.co/mcp/servers/github-smartkamel-prooflens-9ba38dcb)
