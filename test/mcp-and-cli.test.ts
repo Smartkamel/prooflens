@@ -58,6 +58,21 @@ describe("CLI and stdio MCP server", () => {
       const cleanGate = runCli(["text", "--clean", "--fail-on=suspicious", "p\u0430ypal.com\u200b"]);
       expect(cleanGate.status).toBe(1);
       expect(cleanGate.stdout).toBe("paypal.com");
+
+      const tmpPng = path.join(os.tmpdir(), `prooflens-strip-src-${Date.now()}.png`);
+      const tmpOut = path.join(os.tmpdir(), `prooflens-strip-out-${Date.now()}.png`);
+      fs.writeFileSync(tmpPng, buildDemoReceiptPng());
+      try {
+        const stripRes = runCli(["strip", tmpPng, "--out", tmpOut, "--json"]);
+        expect(stripRes.status).toBe(0);
+        const stripJson = JSON.parse(stripRes.stdout) as { removedSegments: string[]; format: string };
+        expect(stripJson.format).toBe("png");
+        expect(stripJson.removedSegments.length).toBe(2);
+        expect(fs.existsSync(tmpOut)).toBe(true);
+      } finally {
+        if (fs.existsSync(tmpPng)) fs.unlinkSync(tmpPng);
+        if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+      }
     } finally {
       fs.unlinkSync(tmpPdf);
     }

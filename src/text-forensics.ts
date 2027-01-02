@@ -61,6 +61,24 @@ const CONFUSABLE_MAP: Record<string, { latin: string; script: string }> = {
   "\u039f": { latin: "O", script: "Greek" }
 };
 
+const ODD_WHITESPACE_NAMES: Record<number, string> = {
+  0x00a0: "NO-BREAK SPACE (NBSP)",
+  0x2007: "FIGURE SPACE",
+  0x202f: "NARROW NO-BREAK SPACE (NNBSP)"
+};
+
+function isDigitOrCurrency(cp: number): boolean {
+  return (
+    (cp >= 0x30 && cp <= 0x39) ||
+    cp === 0x24 || // $
+    cp === 0x25 || // %
+    cp === 0xa3 || // £
+    cp === 0xa5 || // ¥
+    cp === 0x20ac || // €
+    cp === 0x20b9 // ₹
+  );
+}
+
 function isArabicOrPersianLetter(cp: number): boolean {
   return (
     (cp >= 0x0600 && cp <= 0x06ff) ||
@@ -119,6 +137,7 @@ export function inspectTextForensics(input: string): TextForensicsReport {
   let bidiOverrideCount = 0;
   let unicodeTagCount = 0;
   let variationSelectorCount = 0;
+  let oddWhitespaceCount = 0;
   let cleanChars: string[] = [];
 
   let activeTagBuffer = "";
@@ -237,6 +256,17 @@ export function inspectTextForensics(input: string): TextForensicsReport {
       continue;
     }
 
+    // 5. Odd Unicode whitespace (NBSP / NNBSP / Figure Space) near digits or currency symbols
+    if (cp in ODD_WHITESPACE_NAMES) {
+      const prevCp = codePoints[i - 1]?.cp ?? 0;
+      const nextCp = codePoints[i + 1]?.cp ?? 0;
+      if (isDigitOrCurrency(prevCp) || isDigitOrCurrency(nextCp)) {
+        oddWhitespaceCount += 1;
+        cleanChars.push(" ");
+        continue;
+      }
+    }
+
     cleanChars.push(cur.ch);
   }
   flushTagBuffer();
@@ -346,6 +376,16 @@ export function inspectTextForensics(input: string): TextForensicsReport {
     });
   }
 
+  if (oddWhitespaceCount > 0) {
+    signals.push({
+      severity: "info",
+      category: "hidden_text",
+      code: "odd_whitespace_near_numbers",
+      title: "Non standard Unicode space characters found near numbers or amounts",
+      detail: `Found ${oddWhitespaceCount} non breaking or figure space character(s) (U+00A0, U+202F, or U+2007) adjacent to digits or currency symbols; normalized to standard ASCII spaces during cleaning.`
+    });
+  }
+
   return {
     charLength: input.length,
     invisibleCount,
@@ -354,6 +394,7 @@ export function inspectTextForensics(input: string): TextForensicsReport {
     unicodeTagCount,
     decodedTagPayloads,
     variationSelectorCount,
+    oddWhitespaceCount,
     homoglyphCount,
     homoglyphWords,
     findings,

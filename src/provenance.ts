@@ -4,7 +4,8 @@ import type {
   ExifSummary,
   ForensicSignal,
   ImageProvenanceReport,
-  QuantizationInfo
+  QuantizationInfo,
+  StripMetadataResult
 } from "./types.js";
 
 // Standard IJG Annex K luminance quantization table (Q=50 baseline, row-major)
@@ -606,5 +607,177 @@ export function inspectImageProvenance(bytes: Uint8Array): ImageProvenanceReport
     ...(quantization ? { quantization } : {}),
     textChunks,
     signals
+  };
+}
+
+/**
+ * Losslessly strips EXIF, GPS, XMP, C2PA, Photoshop, and comment metadata
+ * segments from JPEG, PNG, and WebP buffers without recompressing a single pixel.
+ */
+export function stripImageMetadata(bytes: Uint8Array): StripMetadataResult {
+  const format = detectImageFormat(bytes);
+  const removedSegments: string[] = [];
+
+  if (format === "jpeg") {
+    const kept: Uint8Array[] = [bytes.subarray(0, 2)]; // SOI
+    let pos = 2;
+
+    while (pos + 2 <= bytes.length) {
+      if (bytes[pos] !== 0xff) {
+        kept.push(bytes.subarray(pos));
+        break;
+      }
+      const markerStart = pos;
+      while (pos < bytes.length && bytes[pos] === 0xff) pos += 1;
+      if (pos >= bytes.length) break;
+      const marker = bytes[pos]!;
+      pos += 1;
+
+      if (marker === 0xda) {
+        // Start of Scan through EOI: copy entropy coded image bytes untouched
+        kept.push(bytes.subarray(markerStart));
+        break;
+      }
+      if (marker === 0xd9) {
+        kept.push(bytes.subarray(markerStart, pos));
+        break;
+      }
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        kept.push(bytes.subarray(markerStart, pos));
+        continue;
+      }
+      if (pos + 2 > bytes.length) break;
+      const segLen = readU16(bytes, pos, false);
+      const segEnd = pos + segLen;
+      if (segLen < 2 || segEnd > bytes.length) {
+        kept.push(bytes.subarray(markerStart));
+        break;
+      }
+
+      const isStrippableApp =
+        marker === 0xe1 || // APP1 EXIF / XMP
+        (marker >= 0xe3 && marker <= 0xef) || // APP3..APP15 (C2PA APP11, Photoshop APP13, etc.)
+        marker === 0xfe; // JPEG COM
+
+      if (isStrippableApp) {
+        const label =
+          marker === 0xfe
+            ? "JPEG_COM"
+            : marker === 0xe1
+              ? "APP1 (EXIF/XMP)"
+              : marker === 0xeb
+                ? "APP11 (C2PA/JUMBF)"
+                : marker === 0xed
+                  ? "APP13 (Photoshop/IPTC)"
+                  : `APP${marker - 0xe0}`;
+        removedSegments.push(label);
+      } else {
+        kept.push(bytes.subarray(markerStart, segEnd));
+      }
+      pos = segEnd;
+    }
+
+    const totalLen = kept.reduce((acc, part) => acc + part.length, 0);
+    const out = new Uint8Array(totalLen);
+    let off = 0;
+    for (const part of kept) {
+      out.set(part, off);
+      off += part.length;
+    }
+    return {
+      format,
+      bytes: out,
+      removedSegments,
+      originalByteLength: bytes.length,
+      cleanedByteLength: out.length
+    };
+  }
+
+  if (format === "png") {
+    const STRIP_PNG_CHUNKS = new Set(["eXIf", "tEXt", "zTXt", "iTXt", "caBX", "c2pa", "tIME"]);
+    const kept: Uint8Array[] = [bytes.subarray(0, 8)];
+    let pos = 8;
+
+    while (pos + 12 <= bytes.length) {
+      const len = readU32(bytes, pos, false);
+      const type = readAscii(bytes, pos + 4, 4);
+      const chunkEnd = pos + 12 + len;
+      if (chunkEnd > bytes.length) break;
+
+      if (STRIP_PNG_CHUNKS.has(type)) {
+        removedSegments.push(`PNG ${type}`);
+      } else {
+        kept.push(bytes.subarray(pos, chunkEnd));
+      }
+      pos = chunkEnd;
+      if (type === "IEND") break;
+    }
+
+    const totalLen = kept.reduce((acc, part) => acc + part.length, 0);
+    const out = new Uint8Array(totalLen);
+    let off = 0;
+    for (const part of kept) {
+      out.set(part, off);
+      off += part.length;
+    }
+    return {
+      format,
+      bytes: out,
+      removedSegments,
+      originalByteLength: bytes.length,
+      cleanedByteLength: out.length
+    };
+  }
+
+  if (format === "webp") {
+    const STRIP_WEBP_CHUNKS = new Set(["EXIF", "XMP", "XMP ", "C2PA", "JUMB"]);
+    const chunks: Uint8Array[] = [];
+    let pos = 12;
+
+    while (pos + 8 <= bytes.length) {
+      const fourcc = readAscii(bytes, pos, 4);
+      const len = readU32(bytes, pos + 4, true);
+      const paddedEnd = Math.min(bytes.length, pos + 8 + len + (len % 2));
+      if (STRIP_WEBP_CHUNKS.has(fourcc)) {
+        removedSegments.push(`WebP ${fourcc.trim()}`);
+      } else {
+        const copy = new Uint8Array(bytes.subarray(pos, paddedEnd));
+        // Clear EXIF (bit 3) and XMP (bit 2) presence flags in VP8X header
+        if (fourcc === "VP8X" && copy.length >= 12) {
+          copy[8] = copy[8]! & ~0x0c;
+        }
+        chunks.push(copy);
+      }
+      pos = paddedEnd;
+    }
+
+    const bodyLen = chunks.reduce((acc, c) => acc + c.length, 0);
+    const out = new Uint8Array(12 + bodyLen);
+    out.set(bytes.subarray(0, 12), 0);
+    const riffSize = 4 + bodyLen;
+    out[4] = riffSize & 0xff;
+    out[5] = (riffSize >>> 8) & 0xff;
+    out[6] = (riffSize >>> 16) & 0xff;
+    out[7] = (riffSize >>> 24) & 0xff;
+    let off = 12;
+    for (const c of chunks) {
+      out.set(c, off);
+      off += c.length;
+    }
+    return {
+      format,
+      bytes: out,
+      removedSegments,
+      originalByteLength: bytes.length,
+      cleanedByteLength: out.length
+    };
+  }
+
+  return {
+    format,
+    bytes: new Uint8Array(bytes),
+    removedSegments,
+    originalByteLength: bytes.length,
+    cleanedByteLength: bytes.length
   };
 }

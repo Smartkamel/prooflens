@@ -13,10 +13,11 @@ export type {
   PdfHiddenTextHit,
   PixelForensicsReport,
   QuantizationInfo,
+  StripMetadataResult,
   TextForensicsReport,
   UnifiedForensicReport
 } from "./types.js";
-export { detectImageFormat, inspectImageProvenance } from "./provenance.js";
+export { detectImageFormat, inspectImageProvenance, stripImageMetadata } from "./provenance.js";
 export {
   decodePngRgba,
   encodePngRgba,

@@ -109,6 +109,14 @@ export interface HiddenCharFinding {
   context: string;
 }
 
+export interface StripMetadataResult {
+  format: "jpeg" | "png" | "webp" | "unknown";
+  bytes: Uint8Array;
+  removedSegments: string[];
+  originalByteLength: number;
+  cleanedByteLength: number;
+}
+
 export interface TextForensicsReport {
   charLength: number;
   invisibleCount: number;
@@ -117,6 +125,7 @@ export interface TextForensicsReport {
   unicodeTagCount: number;
   decodedTagPayloads: string[];
   variationSelectorCount: number;
+  oddWhitespaceCount: number;
   homoglyphCount: number;
   homoglyphWords: Array<{ word: string; scripts: string[]; index: number }>;
   findings: HiddenCharFinding[];

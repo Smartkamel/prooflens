@@ -10,6 +10,7 @@ import {
   inspectText
 } from "./inspect.js";
 import { startMcpServer } from "./mcp.js";
+import { stripImageMetadata } from "./provenance.js";
 import type { ForensicVerdict, UnifiedForensicReport } from "./types.js";
 import { PROOFLENS_VERSION } from "./version.js";
 
@@ -19,6 +20,7 @@ function printHelp(): void {
     "",
     "Usage:",
     "  prooflens inspect <file> [--json] [--markdown] [--html <out.html>] [--fail-on <notice|suspicious|tampered>]",
+    "  prooflens strip <image> [--out <clean-file>] [--json]",
     "  prooflens text [file] [--stdin] [--clean] [--json] [--markdown] [--fail-on <notice|suspicious|tampered>]",
     "  prooflens demo [--html <out.html>] [--json]",
     "  prooflens mcp",
@@ -36,7 +38,7 @@ const VERDICT_RANK: Record<ForensicVerdict, number> = {
 };
 
 const VALID_FAIL_ON = new Set(["notice", "suspicious", "tampered", "tampered_or_synthetic"]);
-const VALUE_FLAGS = new Set(["--html", "--fail-on"]);
+const VALUE_FLAGS = new Set(["--html", "--fail-on", "--out", "-o"]);
 const BOOLEAN_FLAGS = new Set([
   "--json",
   "--markdown",
@@ -242,6 +244,56 @@ function main(): void {
     }
     if (shouldFail(report, failOn)) {
       process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (cmd === "strip") {
+    const target = parsed.positionals[0];
+    if (!target) {
+      process.stderr.write("Error: prooflens strip requires an image file path.\n");
+      process.exitCode = 2;
+      return;
+    }
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      process.stderr.write(`Error: file not found or not a regular file: ${target}\n`);
+      process.exitCode = 2;
+      return;
+    }
+    const rawBytes = new Uint8Array(fs.readFileSync(target));
+    const result = stripImageMetadata(rawBytes);
+    if (result.format === "unknown") {
+      process.stderr.write("Error: prooflens strip supports JPEG, PNG, and WebP images.\n");
+      process.exitCode = 2;
+      return;
+    }
+    const rawOut = parsed.flags.get("--out") ?? parsed.flags.get("-o");
+    const parsedPath = path.parse(path.resolve(target));
+    const outPath =
+      typeof rawOut === "string"
+        ? path.resolve(rawOut)
+        : path.join(parsedPath.dir, `${parsedPath.name}.clean${parsedPath.ext}`);
+    fs.writeFileSync(outPath, result.bytes);
+    const payload = {
+      source: path.resolve(target),
+      output: outPath,
+      format: result.format,
+      removedSegments: result.removedSegments,
+      originalByteLength: result.originalByteLength,
+      cleanedByteLength: result.cleanedByteLength,
+      bytesRemoved: result.originalByteLength - result.cleanedByteLength
+    };
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      const removedDesc =
+        result.removedSegments.length > 0 ? result.removedSegments.join(", ") : "none (already clean)";
+      process.stdout.write(
+        `ProofLens v${PROOFLENS_VERSION} | Lossless metadata strip\n` +
+          `Format: ${result.format.toUpperCase()} | Removed: ${removedDesc}\n` +
+          `Size: ${result.originalByteLength} -> ${result.cleanedByteLength} bytes\n` +
+          `Wrote clean image to ${outPath}\n`
+      );
     }
     return;
   }

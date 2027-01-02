@@ -57,4 +57,14 @@ describe("hidden text and watermark forensics", () => {
     expect(stegoRep.invisibleCount).toBe(1);
     expect(stegoRep.cleanText).toBe("hello world paypal \u2764\ufe0f");
   });
+
+  test("flags non breaking and narrow spaces near currency amounts at info severity and normalizes on clean", () => {
+    const bankLine = "Wire amount: $4\u00a0500.00 (fee 1\u202f00 USD)";
+    const rep = inspectTextForensics(bankLine);
+    expect(rep.oddWhitespaceCount).toBe(2);
+    expect(rep.signals.length).toBe(1);
+    expect(rep.signals[0]!.severity).toBe("info");
+    expect(rep.signals[0]!.code).toBe("odd_whitespace_near_numbers");
+    expect(rep.cleanText).toBe("Wire amount: $4 500.00 (fee 1 00 USD)");
+  });
 });

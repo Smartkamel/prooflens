@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import zlib from "node:zlib";
 import { buildDemoAiJpeg, buildDemoReceiptPng } from "../src/demo.js";
-import { detectImageFormat, inspectImageProvenance } from "../src/provenance.js";
+import { detectImageFormat, inspectImageProvenance, stripImageMetadata } from "../src/provenance.js";
 
 const IJG_LUMA_BASE = [
   16, 11, 10, 16, 24, 40, 51, 61,
@@ -140,5 +140,55 @@ describe("image provenance parser", () => {
     expect(rep.hasXmp).toBe(true);
     expect(rep.aiIndicators.some((m) => m.includes("trainedAlgorithmicMedia"))).toBe(true);
     expect(rep.editorIndicators).toEqual(["Adobe Lightroom"]);
+  });
+
+  test("losslessly strips metadata segments from JPEG, PNG, and WebP without altering image headers", () => {
+    const aiJpg = buildDemoAiJpeg();
+    const strippedJpg = stripImageMetadata(aiJpg);
+    expect(strippedJpg.format).toBe("jpeg");
+    expect(strippedJpg.removedSegments.length).toBe(2);
+    const repJpg = inspectImageProvenance(strippedJpg.bytes);
+    expect(repJpg.width).toBe(512);
+    expect(repJpg.height).toBe(512);
+    expect(repJpg.hasXmp).toBe(false);
+    expect(repJpg.hasC2pa).toBe(false);
+    expect(repJpg.aiIndicators.length).toBe(0);
+
+    const receiptPng = buildDemoReceiptPng();
+    const strippedPng = stripImageMetadata(receiptPng);
+    expect(strippedPng.format).toBe("png");
+    expect(strippedPng.removedSegments).toEqual(["PNG tEXt", "PNG tEXt"]);
+    const repPng = inspectImageProvenance(strippedPng.bytes);
+    expect(repPng.width).toBe(320);
+    expect(repPng.height).toBe(200);
+    expect(repPng.editorIndicators.length).toBe(0);
+    expect(repPng.textChunks.length).toBe(0);
+
+    const vp8x = Buffer.alloc(10);
+    vp8x[0] = 0x0c; // EXIF + XMP flags set
+    vp8x[4] = 99;
+    vp8x[7] = 79;
+    const xmp = Buffer.from("Made with Google AI", "utf8");
+    const paddedXmp = xmp.length + (xmp.length % 2);
+    const total = 12 + (8 + vp8x.length) + (8 + paddedXmp);
+    const webp = Buffer.alloc(total);
+    webp.write("RIFF", 0, "ascii");
+    webp.writeUInt32LE(total - 8, 4);
+    webp.write("WEBP", 8, "ascii");
+    webp.write("VP8X", 12, "ascii");
+    webp.writeUInt32LE(vp8x.length, 16);
+    vp8x.copy(webp, 20);
+    webp.write("XMP ", 30, "ascii");
+    webp.writeUInt32LE(xmp.length, 34);
+    xmp.copy(webp, 38);
+
+    const strippedWebp = stripImageMetadata(new Uint8Array(webp));
+    expect(strippedWebp.format).toBe("webp");
+    expect(strippedWebp.removedSegments).toEqual(["WebP XMP"]);
+    const repWebp = inspectImageProvenance(strippedWebp.bytes);
+    expect(repWebp.width).toBe(100);
+    expect(repWebp.height).toBe(80);
+    expect(repWebp.hasXmp).toBe(false);
+    expect(strippedWebp.bytes[20]! & 0x0c).toBe(0);
   });
 });

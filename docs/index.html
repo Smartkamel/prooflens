@@ -709,18 +709,21 @@
         <div id="signalsContainer"></div>
 
         <div class="dossier-foot">
+          <button id="stripPhotoBtn" class="btn btn-primary">Download clean photo (no EXIF/GPS)</button>
           <button id="downloadDossierBtn" class="btn">Download HTML dossier</button>
           <a class="btn" href="https://github.com/Smartkamel/prooflens" target="_blank" rel="noopener">View source code</a>
         </div>
+        <div id="stripFeedback" style="font-size:12.5px;color:var(--emerald);font-weight:600;margin-top:8px;"></div>
       </aside>
     </section>
 
     <section class="cli-band" id="cliSection">
       <div>
         <h2>Run the same engine from your terminal or CI</h2>
-        <p>Zero production dependencies. Inspect receipts, PDFs, or pasted text offline, or fail pull requests on hidden Unicode traps.</p>
+        <p>Zero production dependencies. Inspect receipts, PDFs, or pasted text offline, strip EXIF/GPS losslessly, or fail pull requests on hidden Unicode traps.</p>
         <pre class="code-block">npx prooflens demo --html prooflens-report.html
 npx prooflens inspect receipt.png --fail-on suspicious
+npx prooflens strip photo.jpg --out photo-clean.jpg
 npx prooflens text offer.txt --clean</pre>
       </div>
       <div>
@@ -766,10 +769,14 @@ npx prooflens text offer.txt --clean</pre>
       let currentMode = "split";
       let splitPct = 52;
       let currentImageEl = null;
+      let currentRawImageBytes = null;
+      let currentImageFilename = "photo.png";
       let currentElaDiff = null;
       let currentRegions = [];
       let currentClones = [];
       let currentReport = null;
+      const stripPhotoBtn = document.getElementById("stripPhotoBtn");
+      const stripFeedback = document.getElementById("stripFeedback");
 
       function esc(str) {
         return String(str)
@@ -1141,6 +1148,87 @@ npx prooflens text offer.txt --clean</pre>
           });
         }
         return { hasC2pa, hasExif, exif, quantization, ai, editors, signals };
+      }
+
+      // ---- LOSSLESS BINARY METADATA STRIPPER (JPEG / PNG / WEBP) ----
+      function stripImageMetadataClient(bytes) {
+        const removed = [];
+        if (bytes && bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+          const kept = [bytes.subarray(0, 2)];
+          let pos = 2;
+          while (pos + 2 <= bytes.length) {
+            if (bytes[pos] !== 0xff) { kept.push(bytes.subarray(pos)); break; }
+            const start = pos;
+            while (pos < bytes.length && bytes[pos] === 0xff) pos++;
+            if (pos >= bytes.length) break;
+            const marker = bytes[pos++];
+            if (marker === 0xda) { kept.push(bytes.subarray(start)); break; }
+            if (marker === 0xd9) { kept.push(bytes.subarray(start, pos)); break; }
+            if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { kept.push(bytes.subarray(start, pos)); continue; }
+            if (pos + 2 > bytes.length) break;
+            const segLen = readU16(bytes, pos, false);
+            const segEnd = pos + segLen;
+            if (segLen < 2 || segEnd > bytes.length) { kept.push(bytes.subarray(start)); break; }
+            if (marker === 0xe1 || (marker >= 0xe3 && marker <= 0xef) || marker === 0xfe) {
+              removed.push(marker === 0xfe ? "JPEG_COM" : marker === 0xe1 ? "EXIF/XMP" : marker === 0xeb ? "C2PA" : marker === 0xed ? "Photoshop" : `APP${marker - 0xe0}`);
+            } else {
+              kept.push(bytes.subarray(start, segEnd));
+            }
+            pos = segEnd;
+          }
+          const total = kept.reduce((s, p) => s + p.length, 0);
+          const out = new Uint8Array(total);
+          let off = 0;
+          for (const p of kept) { out.set(p, off); off += p.length; }
+          return { format: "jpeg", mime: "image/jpeg", ext: ".jpg", bytes: out, removed };
+        }
+        if (bytes && bytes.length >= 16 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+          const drop = new Set(["eXIf", "tEXt", "zTXt", "iTXt", "caBX", "c2pa", "tIME"]);
+          const kept = [bytes.subarray(0, 8)];
+          let pos = 8;
+          while (pos + 12 <= bytes.length) {
+            const len = readU32(bytes, pos, false);
+            const type = readAsciiStr(bytes, pos + 4, 4);
+            const end = pos + 12 + len;
+            if (end > bytes.length) break;
+            if (drop.has(type)) removed.push(type);
+            else kept.push(bytes.subarray(pos, end));
+            pos = end;
+            if (type === "IEND") break;
+          }
+          const total = kept.reduce((s, p) => s + p.length, 0);
+          const out = new Uint8Array(total);
+          let off = 0;
+          for (const p of kept) { out.set(p, off); off += p.length; }
+          return { format: "png", mime: "image/png", ext: ".png", bytes: out, removed };
+        }
+        if (bytes && bytes.length >= 16 && readAsciiStr(bytes, 0, 4) === "RIFF" && readAsciiStr(bytes, 8, 4) === "WEBP") {
+          const drop = new Set(["EXIF", "XMP", "XMP ", "C2PA", "JUMB"]);
+          const chunks = [];
+          let pos = 12;
+          while (pos + 8 <= bytes.length) {
+            const fourcc = readAsciiStr(bytes, pos, 4);
+            const len = readU32(bytes, pos + 4, true);
+            const end = Math.min(bytes.length, pos + 8 + len + (len % 2));
+            if (drop.has(fourcc)) {
+              removed.push(fourcc.trim());
+            } else {
+              const copy = new Uint8Array(bytes.subarray(pos, end));
+              if (fourcc === "VP8X" && copy.length >= 12) copy[8] = copy[8] & ~0x0c;
+              chunks.push(copy);
+            }
+            pos = end;
+          }
+          const bodyLen = chunks.reduce((s, c) => s + c.length, 0);
+          const out = new Uint8Array(12 + bodyLen);
+          out.set(bytes.subarray(0, 12), 0);
+          const riffSize = 4 + bodyLen;
+          out[4] = riffSize & 0xff; out[5] = (riffSize >>> 8) & 0xff; out[6] = (riffSize >>> 16) & 0xff; out[7] = (riffSize >>> 24) & 0xff;
+          let off = 12;
+          for (const c of chunks) { out.set(c, off); off += c.length; }
+          return { format: "webp", mime: "image/webp", ext: ".webp", bytes: out, removed };
+        }
+        return null;
       }
 
       // ---- REAL CLIENT SIDE Q90 ELA + COPY MOVE CLONE DETECTOR ----
@@ -1765,6 +1853,10 @@ npx prooflens text offer.txt --clean</pre>
       };
       const ZERO_WIDTH = new Set([0x00ad, 0x034f, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0xfeff]);
       const BIDI = new Set([0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
+      const ODD_SPACE = new Set([0x00a0, 0x2007, 0x202f]);
+      function isDigitOrCurrencyClient(cp) {
+        return (cp >= 0x30 && cp <= 0x39) || cp === 0x24 || cp === 0x25 || cp === 0xa3 || cp === 0xa5 || cp === 0x20ac || cp === 0x20b9;
+      }
 
       function isPersianLetter(cp) {
         return (cp >= 0x0600 && cp <= 0x06ff) || (cp >= 0x0750 && cp <= 0x077f) || (cp >= 0xfb50 && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff && cp !== 0xfeff);
@@ -1844,7 +1936,7 @@ npx prooflens text offer.txt --clean</pre>
 
         let tagBuf = "";
         const decodedTags = [];
-        let invisibleCount = 0, variationCount = 0, bidiCount = 0, tagCount = 0, homoglyphs = 0, persianPreserved = 0;
+        let invisibleCount = 0, variationCount = 0, oddSpaceCount = 0, bidiCount = 0, tagCount = 0, homoglyphs = 0, persianPreserved = 0;
         let xrayHtml = "";
         let cleanOut = "";
         let inTagRun = false;
@@ -1902,6 +1994,12 @@ npx prooflens text offer.txt --clean</pre>
             xrayHtml += `<span class="token-bad">${esc(ch)} (LOOKALIKE "${CONFUSABLES[ch]}")</span>`;
             continue;
           }
+          if (ODD_SPACE.has(cp) && (isDigitOrCurrencyClient(cps[i - 1]?.cp || 0) || isDigitOrCurrencyClient(cps[i + 1]?.cp || 0))) {
+            oddSpaceCount++;
+            cleanOut += " ";
+            xrayHtml += `<span class="token-bad">NBSP U+${cp.toString(16).toUpperCase().padStart(4, "0")}</span>`;
+            continue;
+          }
           cleanOut += ch;
           xrayHtml += ch === "\n" ? "<br />" : esc(ch);
         }
@@ -1923,6 +2021,7 @@ npx prooflens text offer.txt --clean</pre>
         if (homoglyphs > 0) signals.push({ severity: "high", code: "mixed_script_homoglyph", title: "Lookalike Cyrillic or Greek homoglyph detected", detail: `Found ${homoglyphs} spoofed lookalike letter(s) inside Latin text.` });
         if (invisibleCount > 0) signals.push({ severity: invisibleCount >= 3 ? "medium" : "low", code: "zero_width_watermark", title: "Invisible zero width watermarks detected", detail: `Found ${invisibleCount} hidden zero width character(s).` });
         if (variationCount > 0) signals.push({ severity: variationCount >= 4 ? "medium" : "low", code: "variation_selector_stego", title: "Unicode variation selector sequence detected", detail: `Found ${variationCount} variation selector code point(s) outside standard emoji presentation.` });
+        if (oddSpaceCount > 0) signals.push({ severity: "info", code: "odd_whitespace_near_numbers", title: "Non standard Unicode space near numbers or amounts", detail: `Found ${oddSpaceCount} NBSP/NNBSP character(s) adjacent to digits or currency symbols; normalized to standard ASCII spaces during cleaning.` });
         if (persianPreserved > 0) signals.push({ severity: "info", code: "persian_zwnj_preserved", title: "Valid Persian half space preserved", detail: `Preserved ${persianPreserved} legitimate Persian/Arabic ZWNJ character(s) during sanitization.` });
 
         const hash = await sha256Hex(new TextEncoder().encode(input));
@@ -1945,6 +2044,8 @@ npx prooflens text offer.txt --clean</pre>
         imageStage.classList.toggle("hidden", kind !== "image");
         pdfStage.classList.toggle("hidden", kind !== "pdf");
         textStage.classList.toggle("hidden", kind !== "text");
+        if (stripPhotoBtn) stripPhotoBtn.classList.toggle("hidden", kind !== "image");
+        if (stripFeedback) stripFeedback.textContent = "";
       }
 
       async function loadImageAndAnalyze(img, filename, rawBytes, extraMeta) {
@@ -1954,6 +2055,8 @@ npx prooflens text offer.txt --clean</pre>
         const w = Math.max(32, Math.round(img.naturalWidth * scale));
         const h = Math.max(32, Math.round(img.naturalHeight * scale));
         currentImageEl = img;
+        currentRawImageBytes = rawBytes || null;
+        currentImageFilename = filename || "photo.png";
         activeFileName.textContent = filename;
         activeDims.textContent = `${img.naturalWidth} x ${img.naturalHeight} px`;
 
@@ -2118,6 +2221,37 @@ npx prooflens text offer.txt --clean</pre>
           copyFeedback.textContent = "Cleaned in editor";
         }
         setTimeout(() => { copyFeedback.textContent = ""; }, 2600);
+      });
+
+      stripPhotoBtn.addEventListener("click", () => {
+        if (!currentImageEl) return;
+        const baseName = currentImageFilename.replace(/\.[^.]+$/, "") || "photo";
+        const stripped = currentRawImageBytes ? stripImageMetadataClient(currentRawImageBytes) : null;
+        if (stripped) {
+          const blob = new Blob([stripped.bytes], { type: stripped.mime });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `${baseName}_clean${stripped.ext}`;
+          a.click();
+          URL.revokeObjectURL(url);
+          stripFeedback.textContent =
+            stripped.removed.length > 0
+              ? `Lossless clean copy saved (stripped: ${stripped.removed.join(", ")})`
+              : "Lossless clean copy saved (no EXIF, GPS, or metadata segments found)";
+        } else {
+          // Synthetic built in preset: export clean metadata free PNG directly from canvas
+          origCanvas.toBlob((blob) => {
+            if (!blob) return;
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `${baseName}_clean.png`;
+            a.click();
+            URL.revokeObjectURL(url);
+            stripFeedback.textContent = "Clean metadata free PNG exported locally";
+          }, "image/png");
+        }
       });
 
       document.getElementById("downloadDossierBtn").addEventListener("click", () => {
