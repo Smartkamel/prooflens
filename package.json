@@ -1,6 +1,6 @@
 {
   "name": "prooflens",
-  "version": "0.1.2",
+  "version": "0.1.1",
   "mcpName": "io.github.Smartkamel/prooflens",
   "description": "Zero dependency local forensics lab for photos, bank receipts, PDFs, and text: Error Level Analysis, copy move detection, C2PA provenance, hidden PDF traps, and invisible watermark scanning.",
   "type": "module",
