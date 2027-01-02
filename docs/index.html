@@ -850,7 +850,27 @@ npx prooflens text offer.txt --clean</pre>
         }
       }
 
-      // ---- IMAGE PROVENANCE PARSER (CLIENT SIDE) ----
+      // ---- IMAGE PROVENANCE PARSER (CLIENT SIDE: BINARY EXIF, GPS, C2PA, AND ZIG ZAG DQT) ----
+      const IJG_LUMA_BASE = [
+        16, 11, 10, 16, 24, 40, 51, 61,
+        12, 12, 14, 19, 26, 58, 60, 55,
+        14, 13, 16, 24, 40, 57, 69, 56,
+        14, 17, 22, 29, 51, 87, 80, 62,
+        18, 22, 37, 56, 68, 109, 103, 77,
+        24, 35, 55, 64, 81, 104, 113, 92,
+        49, 64, 78, 87, 103, 121, 120, 101,
+        72, 92, 95, 98, 112, 100, 103, 99
+      ];
+      const JPEG_ZIGZAG = [
+        0, 1, 8, 16, 9, 2, 3, 10,
+        17, 24, 32, 25, 18, 11, 4, 5,
+        12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13, 6, 7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36,
+        29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46,
+        53, 60, 61, 54, 47, 55, 62, 63
+      ];
       const AI_RULES = [
         { label: "IPTC trainedAlgorithmicMedia", re: /trainedAlgorithmicMedia|compositeWithTrainedAlgorithmicMedia/i },
         { label: "C2PA Digital Source Type AI", re: /c2pa\.ai_generated|digitalSourceType.*algorithmic/i },
@@ -858,15 +878,118 @@ npx prooflens text offer.txt --clean</pre>
         { label: "Google SynthID / Imagen", re: /\b(?:Made with Google AI|Google\s+Imagen|SynthID)\b/i },
         { label: "Adobe Firefly", re: /\bAdobe\s+Firefly\b/i },
         { label: "Midjourney", re: /\bMidjourney\b/i },
-        { label: "Stable Diffusion / ComfyUI", re: /Negative prompt:|"class_type"\s*:\s*"KSampler"/i }
+        { label: "Stable Diffusion / ComfyUI", re: /Negative prompt:|"class_type"\s*:\s*"KSampler"/i },
+        { label: "Flux / Black Forest Labs", re: /\b(?:FLUX\.1|Black Forest Labs)\b/i }
       ];
       const EDITOR_RULES = [
-        { label: "Adobe Photoshop", re: /\bAdobe\s+Photoshop\b|Photoshop 3\.0|8BIM/i },
+        { label: "Adobe Photoshop", re: /\bAdobe\s+Photoshop(?!\s+Lightroom)\b|Photoshop 3\.0|8BIM/i },
+        { label: "Adobe Lightroom", re: /\bAdobe\s+Photoshop\s+Lightroom\b/i },
         { label: "Canva", re: /\bCanva\b/i },
         { label: "GIMP", re: /\bGIMP\b/i },
         { label: "Figma", re: /\bFigma\b/i },
-        { label: "Photopea", re: /\bPhotopea\b/i }
+        { label: "Photopea", re: /\bPhotopea\b/i },
+        { label: "Pixelmator / Affinity", re: /\b(?:Pixelmator|Affinity\s+Photo)\b/i }
       ];
+
+      function readU16(bytes, off, le) {
+        const b0 = bytes[off] || 0, b1 = bytes[off + 1] || 0;
+        return le ? (b0 | (b1 << 8)) : ((b0 << 8) | b1);
+      }
+      function readU32(bytes, off, le) {
+        const b0 = bytes[off] || 0, b1 = bytes[off + 1] || 0, b2 = bytes[off + 2] || 0, b3 = bytes[off + 3] || 0;
+        return le ? ((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >>> 0) : (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0);
+      }
+      function readAsciiStr(bytes, start, len) {
+        const end = Math.min(bytes.length, start + len);
+        let s = "";
+        for (let i = start; i < end; i++) {
+          const c = bytes[i] || 0;
+          if (c === 0) break;
+          s += String.fromCharCode(c);
+        }
+        return s.trim();
+      }
+      function readRationalVal(bytes, off, le) {
+        if (off + 8 > bytes.length) return null;
+        const num = readU32(bytes, off, le), den = readU32(bytes, off + 4, le);
+        return den === 0 ? null : num / den;
+      }
+      function parseTiffExifClient(tiff) {
+        const ex = {};
+        if (!tiff || tiff.length < 8) return ex;
+        const le = tiff[0] === 0x49 && tiff[1] === 0x49;
+        const be = tiff[0] === 0x4d && tiff[1] === 0x4d;
+        if (!le && !be) return ex;
+        if (readU16(tiff, 2, le) !== 42) return ex;
+        const ifd0 = readU32(tiff, 4, le);
+        let exifPtr = 0, gpsPtr = 0;
+
+        const getStr = (cnt, vOff) => {
+          if (cnt <= 0) return "";
+          if (cnt <= 4) return readAsciiStr(tiff, vOff, cnt);
+          const ptr = readU32(tiff, vOff, le);
+          return ptr < tiff.length ? readAsciiStr(tiff, ptr, cnt) : "";
+        };
+        const walk = (off, mode) => {
+          if (off <= 0 || off + 2 > tiff.length) return;
+          const entries = readU16(tiff, off, le);
+          let latRef = "N", lonRef = "E", lat, lon;
+          for (let i = 0; i < entries; i++) {
+            const eOff = off + 2 + i * 12;
+            if (eOff + 12 > tiff.length) break;
+            const tag = readU16(tiff, eOff, le);
+            const type = readU16(tiff, eOff + 2, le);
+            const cnt = readU32(tiff, eOff + 4, le);
+            const vOff = eOff + 8;
+            if (mode === "ifd0") {
+              if (tag === 0x010f && type === 2) ex.make = getStr(cnt, vOff);
+              else if (tag === 0x0110 && type === 2) ex.model = getStr(cnt, vOff);
+              else if (tag === 0x0131 && type === 2) ex.software = getStr(cnt, vOff);
+              else if (tag === 0x0132 && type === 2) ex.modifyDate = getStr(cnt, vOff);
+              else if (tag === 0x8769) exifPtr = readU32(tiff, vOff, le);
+              else if (tag === 0x8825) gpsPtr = readU32(tiff, vOff, le);
+            } else if (mode === "exif") {
+              if (tag === 0x9003 && type === 2) ex.dateTimeOriginal = getStr(cnt, vOff);
+            } else if (mode === "gps") {
+              if (tag === 0x0001 && type === 2) latRef = getStr(cnt, vOff) || "N";
+              else if (tag === 0x0003 && type === 2) lonRef = getStr(cnt, vOff) || "E";
+              else if ((tag === 0x0002 || tag === 0x0004) && type === 5 && cnt >= 3) {
+                const ptr = readU32(tiff, vOff, le);
+                const d = readRationalVal(tiff, ptr, le);
+                const m = readRationalVal(tiff, ptr + 8, le);
+                const s = readRationalVal(tiff, ptr + 16, le);
+                if (d !== null && m !== null && s !== null) {
+                  const deg = Math.round((d + m / 60 + s / 3600) * 1000000) / 1000000;
+                  if (tag === 0x0002) lat = deg; else lon = deg;
+                }
+              }
+            }
+          }
+          if (mode === "gps") {
+            if (lat !== undefined) ex.gpsLatitude = latRef.toUpperCase() === "S" ? -lat : lat;
+            if (lon !== undefined) ex.gpsLongitude = lonRef.toUpperCase() === "W" ? -lon : lon;
+          }
+        };
+        walk(ifd0, "ifd0");
+        if (exifPtr > 0) walk(exifPtr, "exif");
+        if (gpsPtr > 0) walk(gpsPtr, "gps");
+        return ex;
+      }
+      function estimateIjgQualityClient(tbl) {
+        if (!tbl || tbl.length < 64) return null;
+        let bestQ = 85, bestDiff = Infinity;
+        for (let q = 1; q <= 100; q++) {
+          const scale = q < 50 ? Math.floor(5000 / q) : 200 - q * 2;
+          let diff = 0;
+          for (let i = 0; i < 64; i++) {
+            const baseVal = IJG_LUMA_BASE[JPEG_ZIGZAG[i]];
+            const expected = Math.max(1, Math.min(255, Math.floor((baseVal * scale + 50) / 100)));
+            diff += Math.abs((tbl[i] || 0) - expected);
+          }
+          if (diff < bestDiff) { bestDiff = diff; bestQ = q; }
+        }
+        return { estimatedQuality: bestQ, standardIjgMatch: bestDiff <= 4 };
+      }
 
       function scanImageBinary(bytes, extraMetaText) {
         const readAsciiSlice = (start, end) => {
@@ -883,8 +1006,89 @@ npx prooflens text offer.txt --clean</pre>
           const tailStart = Math.max(headLen, bytes.length - 65536);
           latin += "\n" + readAsciiSlice(tailStart, bytes.length);
         }
+
+        let exif = {};
+        let hasExif = false;
+        let quantization = null;
+        let hasBinaryC2pa = false;
+
+        // Parse binary JPEG APP1 EXIF, APP11 C2PA, DQT zig-zag tables, and SOF subsampling
+        if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+          let pos = 2, lumaTable = null, subsampling = null;
+          while (pos + 4 <= bytes.length) {
+            if (bytes[pos] !== 0xff) { pos++; continue; }
+            while (pos < bytes.length && bytes[pos] === 0xff) pos++;
+            if (pos >= bytes.length) break;
+            const marker = bytes[pos++];
+            if (marker === 0xd9 || marker === 0xda) break;
+            if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+            if (pos + 2 > bytes.length) break;
+            const segLen = readU16(bytes, pos, false);
+            if (segLen < 2 || pos + segLen > bytes.length) break;
+            const seg = bytes.subarray(pos + 2, pos + segLen);
+            if (marker === 0xe1 && readAsciiStr(seg, 0, 6).startsWith("Exif") && seg.length > 6) {
+              hasExif = true;
+              exif = parseTiffExifClient(seg.subarray(6));
+            } else if (marker === 0xeb) {
+              const s = readAsciiSlice(pos + 2, pos + segLen);
+              if (/c2pa|jumb|jumd/i.test(s)) hasBinaryC2pa = true;
+            } else if (marker === 0xdb) {
+              let qp = 0;
+              while (qp < seg.length) {
+                const pqTq = seg[qp++];
+                const prec = pqTq >> 4, tid = pqTq & 0x0f;
+                const eb = prec === 0 ? 1 : 2;
+                if (qp + 64 * eb > seg.length) break;
+                if (tid === 0 && !lumaTable) {
+                  lumaTable = [];
+                  for (let k = 0; k < 64; k++) lumaTable.push(eb === 1 ? seg[qp + k] : readU16(seg, qp + k * 2, false));
+                }
+                qp += 64 * eb;
+              }
+            } else if ((marker === 0xc0 || marker === 0xc1 || marker === 0xc2) && seg.length >= 9 && seg[5] >= 3) {
+              const samp = seg[7];
+              const h = samp >> 4, v = samp & 0x0f;
+              subsampling = h === 1 && v === 1 ? "4:4:4" : h === 2 && v === 2 ? "4:2:0" : h === 2 && v === 1 ? "4:2:2" : `${h}x${v}`;
+            }
+            pos += segLen;
+          }
+          if (lumaTable) {
+            const est = estimateIjgQualityClient(lumaTable);
+            if (est) quantization = { ...est, subsampling };
+          }
+        } else if (bytes.length >= 16 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+          // Parse binary PNG eXIf and caBX chunks
+          let pos = 8;
+          while (pos + 12 <= bytes.length) {
+            const len = readU32(bytes, pos, false);
+            const type = readAsciiStr(bytes, pos + 4, 4);
+            const ds = pos + 8, de = ds + len;
+            if (de + 4 > bytes.length) break;
+            if (type === "eXIf") { hasExif = true; exif = parseTiffExifClient(bytes.subarray(ds, de)); }
+            else if (type === "caBX" || type === "c2pa") hasBinaryC2pa = true;
+            else if (type === "IEND") break;
+            pos = de + 4;
+          }
+        } else if (bytes.length >= 16 && readAsciiStr(bytes, 0, 4) === "RIFF" && readAsciiStr(bytes, 8, 4) === "WEBP") {
+          let pos = 12;
+          while (pos + 8 <= bytes.length) {
+            const fourcc = readAsciiStr(bytes, pos, 4);
+            const len = readU32(bytes, pos + 4, true);
+            const ds = pos + 8, de = Math.min(bytes.length, ds + len);
+            if (fourcc === "EXIF") {
+              hasExif = true;
+              const chunk = bytes.subarray(ds, de);
+              exif = parseTiffExifClient(chunk.subarray(readAsciiStr(chunk, 0, 4) === "Exif" ? 6 : 0));
+            } else if (fourcc === "C2PA" || fourcc === "JUMB") {
+              hasBinaryC2pa = true;
+            }
+            pos = de + (len % 2);
+          }
+        }
+
+        if (exif.software) latin += "\n" + exif.software;
         if (extraMetaText) latin += "\n" + extraMetaText;
-        const hasC2pa = /\bc2pa\.|jumb|caBX|Content Credentials/i.test(latin);
+        const hasC2pa = hasBinaryC2pa || /\bc2pa\.|jumb|caBX|Content Credentials/i.test(latin);
         const ai = AI_RULES.filter((r) => r.re.test(latin)).map((r) => r.label);
         const editors = EDITOR_RULES.filter((r) => r.re.test(latin)).map((r) => r.label);
         const signals = [];
@@ -912,7 +1116,31 @@ npx prooflens text offer.txt --clean</pre>
             detail: "File header references " + editors.join(", ") + "."
           });
         }
-        return { hasC2pa, ai, editors, signals };
+        if (exif.dateTimeOriginal && exif.modifyDate && exif.dateTimeOriginal !== exif.modifyDate) {
+          signals.push({
+            severity: "medium",
+            code: "timestamp_mismatch",
+            title: "Capture and modification timestamps differ",
+            detail: `DateTimeOriginal (${exif.dateTimeOriginal}) differs from ModifyDate (${exif.modifyDate}), indicating post capture editing or resaving.`
+          });
+        }
+        if (exif.gpsLatitude !== undefined && exif.gpsLongitude !== undefined) {
+          signals.push({
+            severity: "low",
+            code: "gps_location_embedded",
+            title: "Exact GPS coordinates embedded in EXIF",
+            detail: `Location (${exif.gpsLatitude}, ${exif.gpsLongitude}) is stored inside the image header.`
+          });
+        }
+        if (quantization && !quantization.standardIjgMatch && quantization.estimatedQuality !== null) {
+          signals.push({
+            severity: "info",
+            code: "custom_quantization_table",
+            title: "Non standard JPEG quantization table",
+            detail: `Closest IJG quality is Q${quantization.estimatedQuality} (${quantization.subsampling || "unknown subsampling"}), typical of custom editor or mobile export pipelines.`
+          });
+        }
+        return { hasC2pa, hasExif, exif, quantization, ai, editors, signals };
       }
 
       // ---- REAL CLIENT SIDE Q90 ELA + COPY MOVE CLONE DETECTOR ----
@@ -1734,17 +1962,28 @@ npx prooflens text offer.txt --clean</pre>
         const signals = [...prov.signals, ...pixel.signals];
         const hash = await sha256Hex(rawBytes || new TextEncoder().encode(filename));
         const { riskScore, verdict } = computeVerdict(signals);
+        const facts = [
+          { k: "Dimensions", v: `${img.naturalWidth} x ${img.naturalHeight}` },
+          { k: "C2PA Manifest", v: prov.hasC2pa ? "Present" : "None" },
+          { k: "ELA Hotspots", v: String(pixel.regions.length) },
+          { k: "SHA256", v: hash.slice(0, 16), mono: true }
+        ];
+        const cameraName = [prov.exif?.make, prov.exif?.model].filter(Boolean).join(" ").trim();
+        if (cameraName) facts.push({ k: "Camera EXIF", v: cameraName });
+        if (prov.quantization && prov.quantization.estimatedQuality !== null) {
+          const q = prov.quantization;
+          facts.push({ k: "JPEG Quality", v: `Q${q.estimatedQuality} (${q.standardIjgMatch ? "IJG" : "custom"}${q.subsampling ? " " + q.subsampling : ""})` });
+        }
+        if (prov.exif?.dateTimeOriginal) facts.push({ k: "EXIF Capture", v: prov.exif.dateTimeOriginal, mono: true });
+        if (prov.exif?.gpsLatitude !== undefined && prov.exif?.gpsLongitude !== undefined) {
+          facts.push({ k: "GPS Leak", v: `${prov.exif.gpsLatitude}, ${prov.exif.gpsLongitude}`, mono: true });
+        }
         renderDossier({
           target: filename,
           verdict,
           riskScore,
           signals,
-          facts: [
-            { k: "Dimensions", v: `${img.naturalWidth} x ${img.naturalHeight}` },
-            { k: "C2PA Manifest", v: prov.hasC2pa ? "Present" : "None" },
-            { k: "ELA Hotspots", v: String(pixel.regions.length) },
-            { k: "SHA256", v: hash.slice(0, 16), mono: true }
-          ]
+          facts
         });
       }
 
